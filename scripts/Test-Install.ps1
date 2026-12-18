@@ -131,6 +131,16 @@ try {
     Assert-Equal (Get-RustupInitUrl "AMD64") "https://win.rustup.rs/x86_64" "Get-RustupInitUrl AMD64"
     Assert-Equal (Get-RustupInitUrl "ARM64") "https://win.rustup.rs/aarch64" "Get-RustupInitUrl ARM64"
     Assert-Equal (Get-RustupInitUrl "x86") "https://win.rustup.rs/i686" "Get-RustupInitUrl x86"
+
+    # 9. SHA-256 checksum file parsing
+    $validHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    $otherHash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    Assert-Equal (Find-Sha256InChecksumFile "$validHash  aftertone-plugin.exe`n" "aftertone-plugin.exe") $validHash "Parses standard sha256 line"
+    Assert-Equal (Find-Sha256InChecksumFile "$validHash *dist/aftertone-plugin.exe`n" "aftertone-plugin.exe") $validHash "Parses binary-mode sha256 line with path"
+    Assert-Equal (Find-Sha256InChecksumFile "$validHash" "aftertone-plugin.exe") $validHash "Parses bare single-line sha256"
+    Assert-Equal (Find-Sha256InChecksumFile "$otherHash  other.exe`n$validHash  aftertone-plugin.exe`n" "aftertone-plugin.exe") $validHash "Selects matching entry from SHA256SUMS"
+    Assert-True ($null -eq (Find-Sha256InChecksumFile "$otherHash  other.exe`n" "aftertone-plugin.exe")) "Returns null when filename missing from SHA256SUMS"
+    Assert-True ($null -eq (Find-Sha256InChecksumFile "not-a-hash  aftertone-plugin.exe" "aftertone-plugin.exe")) "Rejects invalid hash"
 } finally {
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue

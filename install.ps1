@@ -22,6 +22,12 @@
 
 .PARAMETER Ref
     Pinned commit SHA or tag to install (overrides -Branch).
+
+.PARAMETER BuildFromSource
+    Skips pre-built GitHub Releases and builds from source (installs Rust and MSVC Build Tools if missing).
+
+.PARAMETER Sha256
+    Optional expected 64-char SHA-256 hex digest override when verifying a downloaded release binary.
 #>
 [CmdletBinding()]
 param(
@@ -31,7 +37,9 @@ param(
     [int]$Port = 0,
     [string]$RepoUrl = "https://github.com/arzeck/aftertone-plugin",
     [string]$Branch = "main",
-    [string]$Ref = ""
+    [string]$Ref = "",
+    [switch]$BuildFromSource,
+    [string]$Sha256 = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -382,6 +390,143 @@ function Get-LatestCommitSha([string]$RepoUrl, [string]$GitRef) {
     return $null
 }
 
+function Find-Sha256InChecksumFile([string]$Content, [string]$FileName) {
+    if ([string]::IsNullOrWhiteSpace($Content)) {
+        return $null
+    }
+    $lines = @($Content -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+    if ($lines.Count -eq 1 -and $lines[0] -match '^[0-9a-fA-F]{64}$') {
+        return $lines[0].ToLowerInvariant()
+    }
+    foreach ($line in $lines) {
+        if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+            $hash = $Matches[1].ToLowerInvariant()
+            $entryName = $Matches[2].Trim()
+            $entryLeaf = Split-Path -Leaf $entryName
+            if ($entryName -ieq $FileName -or $entryLeaf -ieq $FileName) {
+                return $hash
+            }
+        }
+    }
+    return $null
+}
+
+function Get-GitHubRelease([string]$RepoUrl, [string]$Tag = "") {
+    $repoSlug = ($RepoUrl -replace '^https?://github\.com/', '') -replace '\.git$', ''
+    $apiUrl = if ([string]::IsNullOrWhiteSpace($Tag)) {
+        "https://api.github.com/repos/$repoSlug/releases/latest"
+    } else {
+        "https://api.github.com/repos/$repoSlug/releases/tags/$Tag"
+    }
+
+    $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    if ($curl) {
+        $res = Invoke-NativeQuiet "curl.exe" @("-fsSL", "--max-time", "15", "-H", "User-Agent: aftertone-plugin-installer", "-H", "Accept: application/vnd.github+json", $apiUrl)
+        if ($res.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($res.Output)) {
+            try {
+                $obj = $res.Output | ConvertFrom-Json
+                if ($obj -and $obj.assets) {
+                    return $obj
+                }
+            } catch { }
+        }
+    }
+
+    try {
+        $rel = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "aftertone-plugin-installer"; "Accept" = "application/vnd.github+json" } -TimeoutSec 15
+        if ($rel -and $rel.assets) {
+            return $rel
+        }
+    } catch { }
+    return $null
+}
+
+function Save-PrebuiltRelease($Release, [string]$OutDir, [string]$BinaryName, [string]$Sha256Override = "") {
+    if (-not $Release -or -not $Release.assets) {
+        return $null
+    }
+    $assets = @($Release.assets)
+    $binAsset = $assets | Where-Object { $_.name -ieq $BinaryName } | Select-Object -First 1
+    if (-not $binAsset) {
+        return $null
+    }
+
+    $expectedHash = $null
+    if (-not [string]::IsNullOrWhiteSpace($Sha256Override)) {
+        if ($Sha256Override.Trim() -notmatch '^[0-9a-fA-F]{64}$') {
+            Stop-Install "Invalid -Sha256 value (expected 64 hex characters)."
+        }
+        $expectedHash = $Sha256Override.Trim().ToLowerInvariant()
+    } else {
+        $sumAsset = $assets | Where-Object { $_.name -ieq "$BinaryName.sha256" -or $_.name -ieq "SHA256SUMS" } | Select-Object -First 1
+        if (-not $sumAsset) {
+            return [PSCustomObject]@{
+                Found = $false
+                Error = "Release '$($Release.tag_name)' is missing a SHA-256 checksum asset ($BinaryName.sha256 or SHA256SUMS)."
+            }
+        }
+        $sumPath = Join-Path $OutDir "$BinaryName.sha256"
+        if (-not (Save-RemoteFile $sumAsset.browser_download_url $sumPath)) {
+            return [PSCustomObject]@{
+                Found = $false
+                Error = "Failed to download checksum asset from $($sumAsset.browser_download_url)."
+            }
+        }
+        $sumContent = Get-Content -LiteralPath $sumPath -Raw -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $sumPath -Force -ErrorAction SilentlyContinue
+        $expectedHash = Find-Sha256InChecksumFile -Content $sumContent -FileName $BinaryName
+        if (-not $expectedHash) {
+            return [PSCustomObject]@{
+                Found = $false
+                Error = "No valid SHA-256 entry for $BinaryName found in $($sumAsset.name)."
+            }
+        }
+    }
+
+    $exeOut = Join-Path $OutDir $BinaryName
+    Write-Step "Downloading pre-built release $($Release.tag_name) ($BinaryName)..." "INFO" "Cyan"
+    if (-not (Save-RemoteFile $binAsset.browser_download_url $exeOut)) {
+        return [PSCustomObject]@{
+            Found = $false
+            Error = "Failed to download pre-built binary from $($binAsset.browser_download_url)."
+        }
+    }
+
+    $actualHash = (Get-FileHash -LiteralPath $exeOut -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        Remove-Item -LiteralPath $exeOut -Force -ErrorAction SilentlyContinue
+        Stop-Install "Pre-built binary SHA-256 verification failed for release '$($Release.tag_name)' (expected $expectedHash, got $actualHash)."
+    }
+
+    $commitSha = $null
+    foreach ($extraName in @("commit.txt", "aftertone.ico", "README.md", "LICENSE")) {
+        $extraAsset = $assets | Where-Object { $_.name -ieq $extraName } | Select-Object -First 1
+        if ($extraAsset) {
+            $extraOut = Join-Path $OutDir $extraName
+            $null = Save-RemoteFile $extraAsset.browser_download_url $extraOut
+        }
+    }
+    $commitFile = Join-Path $OutDir "commit.txt"
+    if (Test-Path -LiteralPath $commitFile) {
+        $rawCommit = (Get-Content -LiteralPath $commitFile -Raw -ErrorAction SilentlyContinue).Trim()
+        if ($rawCommit -match '^[0-9a-fA-F]{7,40}$') {
+            $commitSha = $rawCommit
+        }
+    }
+    if (-not $commitSha -and $Release.target_commitish -and ($Release.target_commitish.Trim() -match '^[0-9a-fA-F]{7,40}$')) {
+        $commitSha = $Release.target_commitish.Trim()
+    }
+
+    return [PSCustomObject]@{
+        Found   = $true
+        ExePath = $exeOut
+        Tag     = [string]$Release.tag_name
+        Commit  = $commitSha
+        Sha256  = $actualHash
+        Error   = $null
+    }
+}
+
 function Stop-AfterTonePlugin {
     $procs = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) {
@@ -582,15 +727,49 @@ function Invoke-AfterToneInstall {
         # Step 2: Refresh PATH while preserving existing process-specific entries
         Update-ProcessPath
 
-        # Step 3: Locate Cargo.toml (local repo or remote/iex clone/ZIP)
+        # Step 3: Prefer pre-built GitHub Release binary (no Rust/MSVC needed); fall back to source build if needed
         $RepoRoot = $PSScriptRoot
         $ManifestDir = Find-CargoManifestDir -RootDir $RepoRoot
         $CommitSha = $null
+        $UsedPrebuiltRelease = $false
+        $PrebuiltExe = $null
+        $NeedsBuild = $false
 
         if (-not $ManifestDir) {
             $TempRoot = Join-Path $env:TEMP ("aftertone-plugin-install-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
             New-Item -ItemType Directory -Force -Path $TempRoot | Out-Null
-            Write-Step "Remote/iex mode: fetching $RepoUrl ($EffectiveRef)..." "INFO" "Cyan"
+
+            $tryPrebuilt = (-not $BuildFromSource) -and ($arch -eq "AMD64") -and (-not ($EffectiveRef -match '^[0-9a-fA-F]{40}$'))
+            if ($tryPrebuilt) {
+                $releaseTag = if ($IsPinnedRef) { $EffectiveRef } else { "" }
+                $label = if ($releaseTag) { "release '$releaseTag'" } else { "latest pre-built release" }
+                Write-Step "Remote/iex mode: checking $RepoUrl for $label..." "INFO" "Cyan"
+                $release = Get-GitHubRelease -RepoUrl $RepoUrl -Tag $releaseTag
+                if ($release) {
+                    $dl = Save-PrebuiltRelease -Release $release -OutDir $TempRoot -BinaryName $ExeName -Sha256Override $Sha256
+                    if ($dl -and $dl.Found) {
+                        $UsedPrebuiltRelease = $true
+                        $PrebuiltExe = $dl.ExePath
+                        $CommitSha = $dl.Commit
+                        $RepoRoot = $TempRoot
+                        Write-Step "Verified pre-built release $($dl.Tag) (SHA-256: $($dl.Sha256.Substring(0, 12))...)" "PASS" "Green"
+                    } elseif ($dl -and $dl.Error) {
+                        Write-Step "$($dl.Error) Falling back to source build..." "WARN" "Yellow"
+                    } else {
+                        Write-Step "Release '$($release.tag_name)' has no $ExeName asset; falling back to source build..." "WARN" "Yellow"
+                    }
+                } else {
+                    Write-Step "No pre-built GitHub Release found yet; falling back to source build..." "WARN" "Yellow"
+                }
+            } elseif ($BuildFromSource) {
+                Write-Step "-BuildFromSource requested; skipping pre-built release download." "INFO" "Cyan"
+            } elseif ($arch -ne "AMD64") {
+                Write-Step "Pre-built releases currently target AMD64 (detected $arch); building from source..." "INFO" "Cyan"
+            }
+        }
+
+        if (-not $UsedPrebuiltRelease -and -not $ManifestDir) {
+            Write-Step "Fetching source from $RepoUrl ($EffectiveRef)..." "INFO" "Cyan"
 
             $fetched = $false
             $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
@@ -635,10 +814,16 @@ function Invoke-AfterToneInstall {
             Write-Step "Source ready at $ManifestDir" "PASS" "Green"
         }
 
-        # Step 4: Toolchain checks (rustc, cargo, MSVC Build Tools)
-        $targetDir = Resolve-CargoTargetDir -ManifestDir $ManifestDir
-        $builtExe = Join-Path $targetDir "release\$ExeName"
-        $NeedsBuild = (-not $SkipBuild) -or (-not (Test-Path -LiteralPath $builtExe))
+        # Step 4: Toolchain checks (only needed when building from source)
+        if ($UsedPrebuiltRelease) {
+            $builtExe = $PrebuiltExe
+            $NeedsBuild = $false
+            Write-Step "Skipping Rust / MSVC Build Tools (using pre-built release binary)." "PASS" "Green"
+        } else {
+            $targetDir = Resolve-CargoTargetDir -ManifestDir $ManifestDir
+            $builtExe = Join-Path $targetDir "release\$ExeName"
+            $NeedsBuild = (-not $SkipBuild) -or (-not (Test-Path -LiteralPath $builtExe))
+        }
 
         if ($NeedsBuild) {
             # Install MSVC C++ Build Tools first so Rustup sees the linker immediately on fresh machines.
@@ -675,7 +860,7 @@ function Invoke-AfterToneInstall {
                 Stop-Install "rustc --version failed (no default Rust toolchain configured)."
             }
             Write-Step "Rust toolchain: $($rustcRes.Output)" "PASS" "Green"
-        } else {
+        } elseif (-not $UsedPrebuiltRelease) {
             Write-Step "Using existing binary: $builtExe" "PASS" "Green"
         }
 
@@ -695,13 +880,13 @@ function Invoke-AfterToneInstall {
         }
 
         # Step 6: Resolve commit SHA for build metadata and health verification
-        if (-not $CommitSha -and (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) {
+        if (-not $UsedPrebuiltRelease -and -not $CommitSha -and (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) {
             $gitShaRes = Invoke-NativeQuiet "git" @("-C", $RepoRoot, "rev-parse", "HEAD")
             if ($gitShaRes.ExitCode -eq 0 -and $gitShaRes.Output -match '^[0-9a-fA-F]{7,40}$') {
                 $CommitSha = $gitShaRes.Output.Trim()
             }
         }
-        if (-not $CommitSha) {
+        if (-not $UsedPrebuiltRelease -and -not $CommitSha) {
             $CommitSha = Get-LatestCommitSha -RepoUrl $RepoUrl -GitRef $EffectiveRef
         }
         if ($CommitSha) {
@@ -756,7 +941,7 @@ function Invoke-AfterToneInstall {
             Stop-Install "Installed binary SHA-256 mismatch (expected $srcHash, got $dstHash)."
         }
 
-        if ($NeedsBuild -and $CommitSha) {
+        if (($NeedsBuild -or $UsedPrebuiltRelease) -and $CommitSha -and ($CommitSha -match '^[0-9a-fA-F]{7,40}$')) {
             Set-Content -LiteralPath (Join-Path $InstallDir "commit.txt") -Value $CommitSha -Encoding Ascii -NoNewline
         }
 
@@ -766,12 +951,19 @@ function Invoke-AfterToneInstall {
                 Copy-Item -LiteralPath $src -Destination (Join-Path $InstallDir $extra) -Force
             }
         }
-        $iconSrc = Join-Path $ManifestDir "assets\aftertone.ico"
-        if (-not (Test-Path -LiteralPath $iconSrc)) {
-            $iconSrc = Join-Path $RepoRoot "assets\aftertone.ico"
+        $iconCandidates = @()
+        if ($ManifestDir) {
+            $iconCandidates += (Join-Path $ManifestDir "assets\aftertone.ico")
         }
-        if (Test-Path -LiteralPath $iconSrc) {
-            Copy-Item -LiteralPath $iconSrc -Destination $InstalledIcon -Force
+        if ($RepoRoot) {
+            $iconCandidates += (Join-Path $RepoRoot "assets\aftertone.ico")
+            $iconCandidates += (Join-Path $RepoRoot "aftertone.ico")
+        }
+        foreach ($iconSrc in $iconCandidates) {
+            if (Test-Path -LiteralPath $iconSrc) {
+                Copy-Item -LiteralPath $iconSrc -Destination $InstalledIcon -Force
+                break
+            }
         }
         Write-Step "Installed $InstalledExe (SHA-256: $($dstHash.Substring(0, 12))...)" "PASS" "Green"
 
@@ -792,7 +984,7 @@ function Invoke-AfterToneInstall {
         $healthInfo = $null
         $ownerMatched = $false
 
-        $expectedHealthCommit = if ($NeedsBuild) { $CommitSha } else { "" }
+        $expectedHealthCommit = if (($NeedsBuild -or $UsedPrebuiltRelease) -and $CommitSha -and ($CommitSha -match '^[0-9a-fA-F]{7,40}$')) { $CommitSha } else { "" }
 
         for ($i = 0; $i -lt 25; $i++) {
             Start-Sleep -Milliseconds 300

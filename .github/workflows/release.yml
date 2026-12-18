@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}".Trim()
+          if (-not $tag) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $tag = "${{ github.ref_name }}"
+            } else {
+              $cargo = Get-Content -LiteralPath "Cargo.toml" -Raw
+              if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+                $tag = "v$($Matches[1])"
+              } else {
+                throw "Could not determine version from Cargo.toml."
+              }
+            }
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "commit=${{ github.sha }}" >> $env:GITHUB_OUTPUT
+          Write-Host "Building release $tag at ${{ github.sha }}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        env:
+          AFTERTONE_BUILD_COMMIT: ${{ steps.meta.outputs.commit }}
+        run: cargo test --locked
+
+      - name: Build release binary
+        env:
+          AFTERTONE_BUILD_COMMIT: ${{ steps.meta.outputs.commit }}
+        run: cargo build --release --locked
+
+      - name: Package release assets and SHA-256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $exeSrc = "target\release\aftertone-plugin.exe"
+          $exeDst = "dist\aftertone-plugin.exe"
+          Copy-Item -LiteralPath $exeSrc -Destination $exeDst -Force
+          $hash = (Get-FileHash -LiteralPath $exeDst -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "dist\aftertone-plugin.exe.sha256" -Value "$hash  aftertone-plugin.exe" -Encoding Ascii
+          Set-Content -LiteralPath "dist\commit.txt" -Value "${{ steps.meta.outputs.commit }}" -Encoding Ascii -NoNewline
+          foreach ($extra in @("assets\aftertone.ico", "README.md", "LICENSE")) {
+            if (Test-Path -LiteralPath $extra) {
+              Copy-Item -LiteralPath $extra -Destination "dist\" -Force
+            }
+          }
+          Write-Host "SHA-256: $hash"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ steps.meta.outputs.commit }}
+          generate_release_notes: true
+          files: |
+            dist/aftertone-plugin.exe
+            dist/aftertone-plugin.exe.sha256
+            dist/commit.txt
+            dist/aftertone.ico
+            dist/README.md
+            dist/LICENSE

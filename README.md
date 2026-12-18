@@ -24,15 +24,15 @@ On Windows, `aftertone-plugin.exe` runs silently in the background with **no ter
 
 ## Requirements
 - **Windows 10/11** (for the background tray installer; core server also builds on other platforms with `--no-tray`)
-- **Rust toolchain** (`cargo` / `rustc`, to build from source)
-- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** on `PATH` (for YouTube fallback)
+- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** on `PATH` *(auto-installed by `install.ps1` if missing; needed only for YouTube fallback)*
 - **Tailscale** *(optional)* — automatically detected if connected
+- **Rust toolchain & MSVC Build Tools** *(only needed when building from source with `-BuildFromSource` or before the first GitHub Release is published)*
 
 ---
 
 ## Quick Install (Windows)
 
-### One-line `iex` install (no manual clone needed)
+### One-line `iex` install (downloads pre-built release, no Rust/MSVC needed)
 ```powershell
 irm https://raw.githubusercontent.com/arzeck/aftertone-plugin/main/install.ps1 | iex
 ```
@@ -40,9 +40,15 @@ irm https://raw.githubusercontent.com/arzeck/aftertone-plugin/main/install.ps1 |
 ```powershell
 curl.exe -fsSL https://raw.githubusercontent.com/arzeck/aftertone-plugin/main/install.ps1 | Out-String | iex
 ```
+To pass flags in `iex` mode:
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/arzeck/aftertone-plugin/main/install.ps1))) -Port 59876 -Startup
+```
+
+When a GitHub Release exists, `install.ps1` downloads the pre-built `aftertone-plugin.exe` (~7 MB), verifies its **SHA-256** checksum against `aftertone-plugin.exe.sha256`, installs it to `%APPDATA%\aftertone`, creates a Start Menu shortcut, and launches the background tray app — **no compiler required**.
 
 ### Or from a local clone
-Run the installer script from PowerShell. It checks all requirements (and automatically installs missing **Rust**, **MSVC C++ Build Tools**, and **`yt-dlp`** via `winget` or official downloaders), builds the release binary, installs to `%APPDATA%\aftertone`, creates a Start Menu shortcut, and launches the background tray app:
+Run the installer script from PowerShell. It checks requirements, builds the release binary (auto-installing missing **MSVC C++ Build Tools**, **Rust**, and **`yt-dlp`** if needed), installs to `%APPDATA%\aftertone`, creates a Start Menu shortcut, and launches the background tray app:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -51,7 +57,17 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 Optional flags:
 - `-Startup` — Automatically enable **Run on Startup** during installation.
 - `-Port 59876` — Check/verify on a custom port.
+- `-Ref <tag|commit-sha>` — Pin to a specific release tag (e.g. `v1.0.0`) or commit SHA.
+- `-Sha256 <hex>` — Optional expected SHA-256 hex digest override for release verification.
+- `-BuildFromSource` — Skip pre-built GitHub Releases and compile from source.
 - `-Uninstall` — Stop the running app, remove the startup entry, shortcut, and `%APPDATA%\aftertone`.
+
+### Publishing a Pre-built Release (Maintainers)
+Push a version tag (`v*`) — GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) automatically runs `cargo test --locked`, builds `aftertone-plugin.exe` on `windows-latest`, generates `aftertone-plugin.exe.sha256` and `commit.txt`, and publishes the GitHub Release (also runnable manually via **Actions → Release → Run workflow**):
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
 
 ---
 
