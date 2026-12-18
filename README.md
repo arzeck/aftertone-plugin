@@ -10,7 +10,7 @@ On Windows, `aftertone-plugin.exe` runs silently in the background with **no ter
 - **Fast Search & Instant Playback**: JioSaavn-first `/search` with pre-decrypted stream URLs and 5-minute search caching.
 - **Zero-Stutter HTTP 206 Range Proxy**: Downloads each active track once in the background into an LRU RAM buffer (`AudioStreamCache`), serving `HEAD` and sequential `Range` requests straight from memory.
 - **YouTube Fallback**: Concurrently races JioSaavn 320kbps AAC/M4A against `yt-dlp` YouTube audio (`140`/`251`/`bestaudio`) when needed.
-- **Auto Tailscale Routing**: Detects an active Tailscale connection (`tailscale status --json`) and automatically binds `0.0.0.0:59876` while rewriting stream URLs to your Tailscale IPv4 (`http://<tailscale-ip>:59876/...`).
+- **Opt-In Tailscale Routing**: Binds to `127.0.0.1:59876` by default for safety. Pass `--tailscale` (or set `AFTERTONE_PLUGIN_TAILSCALE=1`) to bind directly to your Tailscale IPv4 address (`http://<tailscale-ip>:59876/...`) when connected.
 - **Auto Self-Update**: On every startup (release builds), checks GitHub for new commits on `main`, builds the update silently in the background (`%LOCALAPPDATA%\aftertone-update`), swaps the binary, and restarts automatically. Never downgrades local unpushed commits.
 - **Windows System Tray App**:
   - Runs completely in the background (no console window in release builds).
@@ -58,8 +58,8 @@ Optional flags:
 ## Adding to BitChord
 1. Start `aftertone-plugin.exe` (or run `.\install.ps1`).
 2. Click the **AfterTone** icon in the Windows system tray (hidden app icons) -> **Copy BitChord Manifest URL**.
-   - Local: `http://127.0.0.1:59876/manifest.json`
-   - Tailscale connected: `http://<tailscale-ip>:59876/manifest.json`
+   - Local (default): `http://127.0.0.1:59876/manifest.json`
+   - Tailscale opt-in (`--tailscale`): `http://<tailscale-ip>:59876/manifest.json`
 3. In **BitChord** -> **Settings** -> **Addons**:
    - Paste the `manifest.json` URL and click **Add**.
    - Enable **Play from Addons** and **Direct Source Stream** for fastest playback.
@@ -70,7 +70,8 @@ Optional flags:
 ```powershell
 aftertone-plugin.exe --no-tray --port 59876
 ```
-- `--host <IP>` (or `AFTERTONE_PLUGIN_HOST`) — Override bind/advertised host
+- `--host <IP>` (or `AFTERTONE_PLUGIN_HOST`) — Override bind/advertised host (default `127.0.0.1`)
+- `--tailscale` (or `AFTERTONE_PLUGIN_TAILSCALE=1`) — Opt in to binding on your Tailscale IPv4 address when connected
 - `--port <PORT>` (or `AFTERTONE_PLUGIN_PORT`, default `59876`)
 - `--no-tray` — Run in headless console mode without the Windows tray icon
 - `--no-auto-update` (or `AFTERTONE_PLUGIN_NO_UPDATE=1`) — Disable automatic GitHub update checks on startup

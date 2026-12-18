@@ -18,9 +18,13 @@ use aftertone_plugin::updater::{
 #[derive(Parser, Debug)]
 #[command(name = "aftertone-plugin", version, about = "BitChord Addon powered by AfterTone")]
 struct Args {
-    /// Host address to bind to (auto-detects Tailscale when omitted)
+    /// Host address to bind to (defaults to 127.0.0.1)
     #[arg(long)]
     host: Option<String>,
+
+    /// Opt in to exposing the server on the connected Tailscale IPv4 address
+    #[arg(long)]
+    tailscale: bool,
 
     /// Port to listen on
     #[arg(short, long, default_value_t = default_port_arg())]
@@ -149,10 +153,24 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .filter(|s| !s.is_empty())
     });
 
-    let detected_tailscale = detect_tailscale_ip();
+    let tailscale_opt_in = args.tailscale
+        || std::env::var("AFTERTONE_PLUGIN_TAILSCALE")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
+    let detected_tailscale = if tailscale_opt_in || explicit_host.as_deref() == Some("0.0.0.0") {
+        detect_tailscale_ip()
+    } else {
+        None
+    };
+
     let bind_host = match explicit_host {
         Some(ref h) => h.clone(),
-        None if detected_tailscale.is_some() => "0.0.0.0".to_string(),
+        None if tailscale_opt_in => match detected_tailscale {
+            Some(ref ts_ip) => ts_ip.clone(),
+            None => "127.0.0.1".to_string(),
+        },
         None => "127.0.0.1".to_string(),
     };
 
@@ -171,11 +189,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 (ts.clone(), Some(ts))
             }
             (Some(h), _) => (format!("{}:{}", h, actual_port), None),
-            (None, Some(ts_ip)) => {
+            (None, Some(ts_ip)) if tailscale_opt_in => {
                 let ts = format!("{}:{}", ts_ip, actual_port);
                 (ts.clone(), Some(ts))
             }
-            (None, None) => (format!("127.0.0.1:{}", actual_port), None),
+            (None, _) => (format!("127.0.0.1:{}", actual_port), None),
         };
 
         let is_ts = tailscale_host.is_some();
