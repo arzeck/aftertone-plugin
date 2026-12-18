@@ -36,6 +36,10 @@ On Windows, `aftertone-plugin.exe` runs silently in the background with **no ter
 ```powershell
 irm https://raw.githubusercontent.com/arzeck/aftertone-plugin/main/install.ps1 | iex
 ```
+*(If `irm` times out in PowerShell 5.1, use `curl.exe` instead:)*
+```powershell
+curl.exe -fsSL https://raw.githubusercontent.com/arzeck/aftertone-plugin/main/install.ps1 | Out-String | iex
+```
 
 ### Or from a local clone
 Run the installer script from PowerShell. It checks all requirements, builds the release binary, installs to `%APPDATA%\aftertone`, creates a Start Menu shortcut, and launches the background tray app:
