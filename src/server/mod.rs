@@ -140,7 +140,7 @@ async fn manifest_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "id": "aftertone-plugin",
         "name": "AfterTone Plugin (JioSaavn 320kbps + YouTube)",
-        "version": "1.0.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "resources": ["search", "stream"],
         "settings": [
             {

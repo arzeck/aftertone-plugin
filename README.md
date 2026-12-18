@@ -59,7 +59,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 Optional flags:
 - `-Startup` — Automatically enable **Run on Startup** during installation.
 - `-Port 59876` — Check/verify on a custom port.
-- `-Ref <tag|commit-sha>` — Pin to a specific release tag (e.g. `v1.0.0`) or commit SHA.
+- `-Ref <tag|commit-sha>` — Pin to a specific release tag (e.g. `v1.1.0`) or commit SHA.
 - `-Sha256 <hex>` — Optional expected SHA-256 hex digest override for release verification.
 - `-BuildFromSource` — Skip pre-built GitHub Releases and compile from source.
 - `-Uninstall` — Stop the running app, remove the startup entry, shortcut, and `%APPDATA%\aftertone`.
@@ -67,8 +67,8 @@ Optional flags:
 ### Publishing a Pre-built Release (Maintainers)
 Push a version tag (`v*`) — GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) automatically runs `cargo test --locked`, builds `aftertone-plugin.exe` on `windows-latest`, generates `aftertone-plugin.exe.sha256` and `commit.txt`, and publishes the GitHub Release (also runnable manually via **Actions → Release → Run workflow**):
 ```powershell
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
 ---
@@ -94,7 +94,7 @@ aftertone-plugin.exe --no-tray --port 59876
 - `--no-tray` — Run in headless console mode without the Windows tray icon
 - `--no-auto-update` (or `AFTERTONE_PLUGIN_NO_UPDATE=1`) — Disable automatic update checks on startup
 - `AFTERTONE_PLUGIN_REPO` — Override the GitHub repository (default: `arzeck/aftertone-plugin`)
-- `AFTERTONE_PLUGIN_UPDATE_REF` — Pinned release tag (e.g. `v1.0.1`) or 40-char commit SHA required for updates
+- `AFTERTONE_PLUGIN_UPDATE_REF` — Pinned release tag (e.g. `v1.1.0`) or 40-char commit SHA required for updates
 - `AFTERTONE_PLUGIN_UPDATE_SHA256` — Expected 64-char SHA-256 hex digest (required for pinned commit archives; optional override for releases that ship `.sha256` / `SHA256SUMS`)
 
 ---
