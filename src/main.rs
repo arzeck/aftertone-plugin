@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
+use aftertone_plugin::logging;
 use aftertone_plugin::network::detect_tailscale_ip;
 use aftertone_plugin::server::{build_router, AppState};
 use aftertone_plugin::tray::{acquire_single_instance, run_tray_loop, TrayController};
@@ -133,9 +134,26 @@ fn spawn_update_task(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    logging::init();
+    if let Err(err) = run() {
+        logging::log_line("ERROR", &format!("Fatal startup/runtime error: {}", err));
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = Args::parse();
     cleanup_old_binaries();
     let original_exe = std::env::current_exe().ok();
+    logging::log_line(
+        "INFO",
+        &format!(
+            "Starting aftertone-plugin v{} (commit {})",
+            env!("CARGO_PKG_VERSION"),
+            short_sha(&current_commit())
+        ),
+    );
 
     let mut single_instance = if !args.no_tray {
         match acquire_single_instance() {
@@ -180,7 +198,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let (advertised_host, is_tailscale) = rt.block_on(async {
         let bind_addr = format!("{}:{}", bind_host, args.port);
-        let listener = TcpListener::bind(&bind_addr).await?;
+        let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
+            let msg = format!("Failed to bind {}: {}", bind_addr, e);
+            logging::log_line("ERROR", &msg);
+            msg
+        })?;
         let actual_port = listener.local_addr()?.port();
 
         let (advertised_host, tailscale_host) = match (explicit_host, detected_tailscale) {
@@ -197,6 +219,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         };
 
         let is_ts = tailscale_host.is_some();
+        logging::log_line(
+            "INFO",
+            &format!(
+                "Listening on http://{} (bind={}, tailscale={})",
+                advertised_host, bind_addr, is_ts
+            ),
+        );
         let state = AppState::new(advertised_host.clone()).with_tailscale_host(tailscale_host);
         let warmup_state = state.clone();
         tokio::spawn(async move {
