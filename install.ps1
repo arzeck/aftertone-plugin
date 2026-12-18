@@ -166,12 +166,38 @@ if ($TailscaleIp) {
     Write-Step "Tailscale not connected (will use 127.0.0.1)" "INFO" "Gray"
 }
 
-# 5. Build Release Binary
+# 5. Resolve current commit SHA for auto-updater tracking
+$CommitSha = $null
+if (Test-Path (Join-Path $SourceDir ".git")) {
+    try {
+        $sha = (& git -C $SourceDir rev-parse HEAD) 2>$null
+        if ($sha -and $sha.Trim() -match '^[0-9a-fA-F]{7,40}$') {
+            $CommitSha = $sha.Trim()
+        }
+    } catch { }
+}
+if (-not $CommitSha) {
+    try {
+        $repoSlug = ($RepoUrl -replace '^https?://github\.com/', '') -replace '\.git$', ''
+        $commitInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$repoSlug/commits/$Branch" -Headers @{ "User-Agent" = "aftertone-plugin-installer" } -TimeoutSec 10
+        if ($commitInfo.sha -and $commitInfo.sha -match '^[0-9a-fA-F]{7,40}$') {
+            $CommitSha = $commitInfo.sha
+        }
+    } catch { }
+}
+if ($CommitSha) {
+    Write-Step "Tracking commit: $($CommitSha.Substring(0, 7))" "INFO" "Gray"
+}
+
+# 6. Build Release Binary
 if ($NeedsBuild) {
     Write-Host "`n=== Building Release Binary ===" -ForegroundColor Cyan
     Push-Location $SourceDir
     try {
         Stop-AfterTonePlugin
+        if ($CommitSha) {
+            $env:AFTERTONE_BUILD_COMMIT = $CommitSha
+        }
         & cargo build --release
         if ($LASTEXITCODE -ne 0) {
             Write-Step "cargo build --release failed." "FAIL" "Red"
@@ -187,12 +213,16 @@ if (-not (Test-Path $PrebuiltExe)) {
     exit 1
 }
 
-# 6. Install to %APPDATA%\aftertone
+# 7. Install to %APPDATA%\aftertone
 Write-Host "`n=== Installing to $InstallDir ===" -ForegroundColor Cyan
 Stop-AfterTonePlugin
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -Path $PrebuiltExe -Destination $InstalledExe -Force
+
+if ($CommitSha) {
+    Set-Content -Path (Join-Path $InstallDir "commit.txt") -Value $CommitSha -NoNewline
+}
 
 foreach ($extra in @("README.md", "LICENSE")) {
     $src = Join-Path $SourceDir $extra

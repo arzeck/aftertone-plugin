@@ -124,10 +124,12 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let commit = crate::updater::current_commit();
     Json(serde_json::json!({
         "ok": true,
         "host": state.default_host,
         "tailscale": state.tailscale_host.is_some(),
+        "commit": commit,
     }))
 }
 

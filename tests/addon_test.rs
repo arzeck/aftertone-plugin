@@ -15,6 +15,9 @@ use aftertone_plugin::audio::StreamResolver;
 use aftertone_plugin::network::{is_loopback_host, is_tailscale_cgnat, parse_tailscale_status_json};
 use aftertone_plugin::server::{build_router, AppState, CachedTrack};
 use aftertone_plugin::tray::{format_startup_command, select_best_ico_image};
+use aftertone_plugin::updater::{
+    is_valid_sha, parse_commit_response, parse_compare_status, short_sha, CompareDecision,
+};
 
 #[test]
 fn test_des_decrypt_edge_cases() {
@@ -457,4 +460,48 @@ fn test_tray_icon_selection_and_startup_command() {
         cmd,
         r#""C:\Users\Test\AppData\Roaming\aftertone\aftertone-plugin.exe""#
     );
+}
+
+#[test]
+fn test_updater_sha_and_github_parsers() {
+    assert!(is_valid_sha("30487a5"));
+    assert!(is_valid_sha("30487a5123456789abcdef0123456789abcdef01"));
+    assert!(!is_valid_sha("unknown"));
+    assert!(!is_valid_sha("12345"));
+    assert!(!is_valid_sha("zzzzzzz"));
+    assert_eq!(short_sha("30487a5123456789abcdef0123456789abcdef01"), "30487a5");
+    assert_eq!(short_sha("abc"), "abc");
+
+    let commit_json = r#"{
+        "sha": "0123456789abcdef0123456789abcdef01234567",
+        "commit": {
+            "message": "feat: add auto-updater\n\nMore details here"
+        }
+    }"#;
+    assert_eq!(
+        parse_commit_response(commit_json),
+        Some((
+            "0123456789abcdef0123456789abcdef01234567".to_string(),
+            "feat: add auto-updater".to_string()
+        ))
+    );
+    assert!(parse_commit_response(r#"{"sha":"not-a-sha"}"#).is_none());
+
+    assert_eq!(
+        parse_compare_status(r#"{"status":"identical","ahead_by":0}"#),
+        Some(CompareDecision::UpToDate)
+    );
+    assert_eq!(
+        parse_compare_status(r#"{"status":"ahead","ahead_by":3}"#),
+        Some(CompareDecision::UpdateAvailable { ahead_by: 3 })
+    );
+    assert_eq!(
+        parse_compare_status(r#"{"status":"behind","ahead_by":0}"#),
+        Some(CompareDecision::LocalAhead)
+    );
+    assert_eq!(
+        parse_compare_status(r#"{"status":"diverged","ahead_by":2}"#),
+        Some(CompareDecision::Diverged)
+    );
+    assert_eq!(parse_compare_status(r#"{"status":"unknown"}"#), None);
 }

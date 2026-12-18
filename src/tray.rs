@@ -1,5 +1,54 @@
 //! Windows System Tray (Hidden App Icons) & Run-on-Startup Registry Integration
 
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Thread-safe handle used by the background updater to display notifications or trigger a restart.
+#[derive(Clone, Default)]
+pub struct TrayController {
+    hwnd: Arc<AtomicIsize>,
+    pending_balloon: Arc<Mutex<Option<(String, String)>>>,
+    restart_requested: Arc<AtomicBool>,
+}
+
+impl TrayController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn should_restart(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
+    }
+
+    #[cfg(windows)]
+    pub fn show_balloon(&self, title: &str, body: &str) {
+        if let Ok(mut slot) = self.pending_balloon.lock() {
+            *slot = Some((title.to_string(), body.to_string()));
+        }
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            win::post_balloon_msg(hwnd);
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn show_balloon(&self, _title: &str, _body: &str) {}
+
+    #[cfg(windows)]
+    pub fn request_restart(&self) {
+        self.restart_requested.store(true, Ordering::SeqCst);
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            win::post_restart_msg(hwnd);
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn request_restart(&self) {
+        self.restart_requested.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Parses an `.ico` buffer and returns the slice for the best matching entry (preferring 32x32).
 pub fn select_best_ico_image(ico: &[u8]) -> Option<(&[u8], i32, i32)> {
     if ico.len() < 6 {
@@ -24,7 +73,10 @@ pub fn select_best_ico_image(ico: &[u8]) -> Option<(&[u8], i32, i32)> {
             u32::from_le_bytes([ico[base + 12], ico[base + 13], ico[base + 14], ico[base + 15]])
                 as usize;
 
-        if image_offset.checked_add(bytes_in_res).map_or(true, |end| end > ico.len()) {
+        if image_offset
+            .checked_add(bytes_in_res)
+            .map_or(true, |end| end > ico.len())
+        {
             continue;
         }
 
@@ -53,10 +105,12 @@ pub fn format_startup_command(exe_path: &std::path::Path) -> String {
 
 #[cfg(windows)]
 mod win {
-    use super::{format_startup_command, select_best_ico_image};
+    use super::{format_startup_command, select_best_ico_image, TrayController};
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::{copy_nonoverlapping, null, null_mut};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
         WPARAM,
@@ -92,12 +146,27 @@ mod win {
     const RUN_VALUE_NAME: &str = "AfterTonePlugin";
     const TRAY_ICON_ID: u32 = 1;
     const WM_TRAY_CALLBACK: u32 = WM_USER + 1;
+    const WM_TRAY_BALLOON: u32 = WM_USER + 2;
+    const WM_TRAY_RESTART: u32 = WM_USER + 3;
 
     const CMD_COPY_URL: usize = 1001;
     const CMD_TOGGLE_STARTUP: usize = 1002;
-    const CMD_EXIT: usize = 1003;
+    const CMD_CHECK_UPDATE: usize = 1003;
+    const CMD_EXIT: usize = 1004;
 
     const CF_UNICODETEXT_VAL: u32 = 13;
+
+    pub fn post_balloon_msg(hwnd: HWND) {
+        unsafe {
+            PostMessageW(hwnd, WM_TRAY_BALLOON, 0, 0);
+        }
+    }
+
+    pub fn post_restart_msg(hwnd: HWND) {
+        unsafe {
+            PostMessageW(hwnd, WM_TRAY_RESTART, 0, 0);
+        }
+    }
 
     pub struct SingleInstanceGuard(HANDLE);
 
@@ -254,6 +323,8 @@ mod win {
         status_label: String,
         icon: HICON,
         taskbar_created_msg: u32,
+        controller: TrayController,
+        on_check_update: Arc<dyn Fn() + Send + Sync>,
     }
 
     fn add_tray_icon(hwnd: HWND, state: &TrayState) {
@@ -306,12 +377,14 @@ mod win {
 
             let status_w = to_wide(&state.status_label);
             let copy_w = to_wide("Copy BitChord Manifest URL");
+            let update_w = to_wide("Check for Updates");
             let startup_w = to_wide("Run on Startup");
             let exit_w = to_wide("Exit");
 
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_w.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, CMD_COPY_URL, copy_w.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE, update_w.as_ptr());
 
             let startup_flags = if is_startup_enabled() {
                 MF_STRING | MF_CHECKED
@@ -361,6 +434,25 @@ mod win {
                 return 0;
             }
 
+            if msg == WM_TRAY_BALLOON {
+                let maybe = state
+                    .controller
+                    .pending_balloon
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| s.take());
+                if let Some((title, body)) = maybe {
+                    show_balloon(hwnd, state, &title, &body);
+                }
+                return 0;
+            }
+
+            if msg == WM_TRAY_RESTART {
+                remove_tray_icon(hwnd);
+                PostQuitMessage(0);
+                return 0;
+            }
+
             if msg == WM_TRAY_CALLBACK {
                 let mouse_msg = (lparam as u32) & 0xFFFF;
                 if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONUP {
@@ -381,6 +473,9 @@ mod win {
                                 &format!("Paste in BitChord -> Addons:\n{}", state.manifest_url),
                             );
                         }
+                    }
+                    CMD_CHECK_UPDATE => {
+                        (state.on_check_update)();
                     }
                     CMD_TOGGLE_STARTUP => {
                         let currently = is_startup_enabled();
@@ -412,12 +507,21 @@ mod win {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    pub fn run_tray_loop(advertised_host: &str, is_tailscale: bool) {
+    pub fn run_tray_loop(
+        advertised_host: &str,
+        is_tailscale: bool,
+        commit_short: &str,
+        controller: TrayController,
+        on_check_update: Arc<dyn Fn() + Send + Sync>,
+    ) {
         let manifest_url = format!("http://{}/manifest.json", advertised_host);
         let status_label = if is_tailscale {
-            format!("AfterTone Plugin (Tailscale) — {}", advertised_host)
+            format!(
+                "AfterTone ({}) [Tailscale] — {}",
+                commit_short, advertised_host
+            )
         } else {
-            format!("AfterTone Plugin — {}", advertised_host)
+            format!("AfterTone ({}) — {}", commit_short, advertised_host)
         };
 
         unsafe {
@@ -432,6 +536,8 @@ mod win {
                 status_label,
                 icon,
                 taskbar_created_msg: RegisterWindowMessageW(taskbar_msg_name.as_ptr()),
+                controller: controller.clone(),
+                on_check_update,
             });
             let state_ptr = Box::into_raw(state);
 
@@ -468,6 +574,7 @@ mod win {
             );
 
             if hwnd != 0 {
+                controller.hwnd.store(hwnd, Ordering::SeqCst);
                 add_tray_icon(hwnd, &*state_ptr);
                 show_balloon(
                     hwnd,
@@ -488,6 +595,7 @@ mod win {
                     DispatchMessageW(&msg);
                 }
 
+                controller.hwnd.store(0, Ordering::SeqCst);
                 remove_tray_icon(hwnd);
             }
 
@@ -500,7 +608,10 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{acquire_single_instance, is_startup_enabled, run_tray_loop, set_startup_enabled, SingleInstanceGuard};
+pub use win::{
+    acquire_single_instance, is_startup_enabled, run_tray_loop, set_startup_enabled,
+    SingleInstanceGuard,
+};
 
 #[cfg(not(windows))]
 pub struct SingleInstanceGuard;
@@ -521,4 +632,11 @@ pub fn set_startup_enabled(_enable: bool) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn run_tray_loop(_advertised_host: &str, _is_tailscale: bool) {}
+pub fn run_tray_loop(
+    _advertised_host: &str,
+    _is_tailscale: bool,
+    _commit_short: &str,
+    _controller: TrayController,
+    _on_check_update: Arc<dyn Fn() + Send + Sync>,
+) {
+}
