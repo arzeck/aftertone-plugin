@@ -6,38 +6,47 @@
     Enables "Run on Startup" in HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
 
 .PARAMETER Uninstall
-    Stops AfterTone Plugin, removes startup registration, Start Menu shortcut, and %APPDATA%\aftertone.
+    Stops AfterTone Plugin, removes startup registration, Start Menu shortcut, and plugin files in %APPDATA%\aftertone.
 
 .PARAMETER SkipBuild
-    Installs an existing target\release\aftertone-plugin.exe without running cargo build.
+    Installs an existing built aftertone-plugin.exe without running cargo build.
+
+.PARAMETER Port
+    TCP port for the addon HTTP server (1-65535). Defaults to AFTERTONE_PLUGIN_PORT or 59876.
 
 .PARAMETER RepoUrl
     GitHub repository URL for remote/iex installs.
 
 .PARAMETER Branch
-    GitHub branch name for remote/iex installs.
+    GitHub branch name for remote/iex installs (unpinned; emits a warning unless -Ref is given).
+
+.PARAMETER Ref
+    Pinned commit SHA or tag to install (overrides -Branch).
 #>
 [CmdletBinding()]
 param(
     [switch]$Startup,
     [switch]$Uninstall,
     [switch]$SkipBuild,
+    [int]$Port = 0,
     [string]$RepoUrl = "https://github.com/arzeck/aftertone-plugin",
-    [string]$Branch = "main"
+    [string]$Branch = "main",
+    [string]$Ref = ""
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$IsIexMode = [string]::IsNullOrWhiteSpace($PSScriptRoot)
+$IsIexMode = [string]::IsNullOrWhiteSpace($PSScriptRoot) -and [string]::IsNullOrWhiteSpace($PSCommandPath)
 $InstallDir = Join-Path $env:APPDATA "aftertone"
 $ExeName = "aftertone-plugin.exe"
 $InstalledExe = Join-Path $InstallDir $ExeName
+$InstalledIcon = Join-Path $InstallDir "aftertone.ico"
+$LogFilePath = Join-Path $InstallDir "aftertone.log"
 $RunRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $RunValueName = "AfterTonePlugin"
 $ShortcutPath = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\AfterTone Plugin.lnk"
-$Port = if ($env:AFTERTONE_PLUGIN_PORT) { $env:AFTERTONE_PLUGIN_PORT } else { "59876" }
 
 function Write-Step([string]$Label, [string]$Status, [string]$Color = "Cyan") {
     Write-Host ("[{0}] {1}" -f $Status, $Label) -ForegroundColor $Color
@@ -46,28 +55,59 @@ function Write-Step([string]$Label, [string]$Status, [string]$Color = "Cyan") {
 function Stop-Install([string]$Message, [int]$Code = 1) {
     Write-Step $Message "FAIL" "Red"
     if ($IsIexMode) {
-        # Avoid closing the user's PowerShell window when run via `irm ... | iex`.
+        # Never call exit in iex/scriptblock mode so the caller's shell stays open.
         throw $Message
     }
     exit $Code
 }
 
+function Resolve-InstallPort([int]$RequestedPort, [string]$EnvPortValue) {
+    $resolved = $RequestedPort
+    if ($resolved -eq 0) {
+        if (-not [string]::IsNullOrWhiteSpace($EnvPortValue)) {
+            $parsed = 0
+            if (-not [int]::TryParse($EnvPortValue.Trim(), [ref]$parsed)) {
+                throw "Invalid AFTERTONE_PLUGIN_PORT value: '$EnvPortValue'."
+            }
+            $resolved = $parsed
+        } else {
+            $resolved = 59876
+        }
+    }
+    if ($resolved -lt 1 -or $resolved -gt 65535) {
+        throw "Invalid port: $resolved. Port must be between 1 and 65535."
+    }
+    return $resolved
+}
+
 function Update-ProcessPath {
-    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
-    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    $currentParts = if ($env:Path) { $env:Path -split ";" } else { @() }
+    $machineRaw = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userRaw = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    $machineParts = if ($machineRaw) { $machineRaw -split ";" } else { @() }
+    $userParts = if ($userRaw) { $userRaw -split ";" } else { @() }
     $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
-    $parts = @($machinePath, $userPath, $cargoBin) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    $env:Path = ($parts -join ";")
+
+    $seen = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
+    $merged = New-Object "System.Collections.Generic.List[string]"
+
+    foreach ($entry in @($currentParts + $machineParts + $userParts + @($cargoBin))) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        $trimmed = $entry.Trim()
+        if ($seen.Add($trimmed)) {
+            $merged.Add($trimmed)
+        }
+    }
+    $env:Path = ($merged -join ";")
 }
 
 function Invoke-NativeQuiet([string]$FilePath, [string[]]$Arguments) {
-    # PowerShell 5.1 turns native stderr into terminating errors when $ErrorActionPreference = "Stop".
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
         $output = & $FilePath @Arguments 2>$null
         return [PSCustomObject]@{
-            ExitCode = $LASTEXITCODE
+            ExitCode = [int]$LASTEXITCODE
             Output   = ($output | Out-String).Trim()
         }
     } catch {
@@ -81,35 +121,102 @@ function Invoke-NativeQuiet([string]$FilePath, [string[]]$Arguments) {
 }
 
 function Invoke-NativeVisible([string]$FilePath, [string[]]$Arguments) {
+    # Stream output directly to host so stdout never leaks into the integer return value.
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $FilePath @Arguments
-        return $LASTEXITCODE
+        & $FilePath @Arguments | Out-Host
+        return [int]$LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prev
     }
+}
+
+function Find-CargoManifestDir([string]$RootDir) {
+    if ([string]::IsNullOrWhiteSpace($RootDir) -or -not (Test-Path -LiteralPath $RootDir)) {
+        return $null
+    }
+    $rootCargo = Join-Path $RootDir "Cargo.toml"
+    if (Test-Path -LiteralPath $rootCargo) {
+        return $RootDir
+    }
+    $subDirs = Get-ChildItem -LiteralPath $RootDir -Directory -ErrorAction SilentlyContinue
+    foreach ($dir in $subDirs) {
+        $candidate = Join-Path $dir.FullName "Cargo.toml"
+        if (Test-Path -LiteralPath $candidate) {
+            return $dir.FullName
+        }
+    }
+    return $null
+}
+
+function Resolve-CargoTargetDir([string]$ManifestDir) {
+    $fallback = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+            $env:CARGO_TARGET_DIR
+        } else {
+            Join-Path $ManifestDir $env:CARGO_TARGET_DIR
+        }
+    } else {
+        Join-Path $ManifestDir "target"
+    }
+
+    $cargoCmd = Get-Command "cargo" -ErrorAction SilentlyContinue
+    if (-not $cargoCmd) {
+        return $fallback
+    }
+
+    $manifestPath = Join-Path $ManifestDir "Cargo.toml"
+    $res = Invoke-NativeQuiet "cargo" @("metadata", "--format-version", "1", "--no-deps", "--manifest-path", $manifestPath)
+    if ($res.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($res.Output)) {
+        try {
+            $meta = $res.Output | ConvertFrom-Json
+            if ($meta -and -not [string]::IsNullOrWhiteSpace($meta.target_directory)) {
+                return [string]$meta.target_directory
+            }
+        } catch { }
+    }
+    return $fallback
+}
+
+function Test-MsvcBuildTools {
+    if ((Get-Command "link.exe" -ErrorAction SilentlyContinue) -and (Get-Command "cl.exe" -ErrorAction SilentlyContinue)) {
+        return $true
+    }
+    $vswhereCandidates = @(
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe",
+        "$env:ProgramFiles\Microsoft Visual Studio\Installer\vswhere.exe"
+    )
+    foreach ($vswhere in $vswhereCandidates) {
+        if (Test-Path -LiteralPath $vswhere) {
+            $res = Invoke-NativeQuiet $vswhere @("-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath")
+            if ($res.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($res.Output)) {
+                return $true
+            }
+        }
+    }
+    return $false
 }
 
 function Save-RemoteFile([string]$Url, [string]$OutFile) {
     $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
     if ($curl) {
         $code = Invoke-NativeVisible "curl.exe" @("-fsSL", "--retry", "2", "--max-time", "60", "-o", $OutFile, $Url)
-        if ($code -eq 0 -and (Test-Path $OutFile) -and (Get-Item $OutFile).Length -gt 0) {
+        if ($code -eq 0 -and (Test-Path -LiteralPath $OutFile) -and (Get-Item -LiteralPath $OutFile).Length -gt 0) {
             return $true
         }
     }
     try {
         Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 60
-        return (Test-Path $OutFile) -and (Get-Item $OutFile).Length -gt 0
+        return (Test-Path -LiteralPath $OutFile) -and (Get-Item -LiteralPath $OutFile).Length -gt 0
     } catch {
         return $false
     }
 }
 
-function Get-LatestCommitSha([string]$RepoUrl, [string]$Branch) {
+function Get-LatestCommitSha([string]$RepoUrl, [string]$GitRef) {
     $repoSlug = ($RepoUrl -replace '^https?://github\.com/', '') -replace '\.git$', ''
-    $apiUrl = "https://api.github.com/repos/$repoSlug/commits/$Branch"
+    $apiUrl = "https://api.github.com/repos/$repoSlug/commits/$GitRef"
 
     $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
     if ($curl) {
@@ -134,316 +241,497 @@ function Get-LatestCommitSha([string]$RepoUrl, [string]$Branch) {
 }
 
 function Stop-AfterTonePlugin {
-    $procs = Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue
-    if ($procs) {
-        Write-Step "Stopping running aftertone-plugin process(es)..." "INFO" "Yellow"
-        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-        $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 400
+    $procs = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) {
+        return $false
     }
+    Write-Step "Stopping running aftertone-plugin process(es)..." "INFO" "Yellow"
+    $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+    $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+
+    $remaining = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
+    if ($remaining.Count -gt 0) {
+        $pids = ($remaining | ForEach-Object { $_.Id }) -join ", "
+        Stop-Install "Could not stop aftertone-plugin (still running PID: $pids). Close it and retry."
+    }
+    return $true
 }
 
-function Copy-WithRetry([string]$Source, [string]$Destination) {
+function Backup-AndCopyBinary([string]$Source, [string]$Destination) {
+    $backupPath = $null
+    if (Test-Path -LiteralPath $Destination) {
+        $backupPath = "$Destination.install.old"
+        Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        Move-Item -LiteralPath $Destination -Destination $backupPath -Force -ErrorAction Stop
+    }
+
     for ($attempt = 1; $attempt -le 5; $attempt++) {
         try {
-            Copy-Item -Path $Source -Destination $Destination -Force -ErrorAction Stop
-            return
+            Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+            return $backupPath
         } catch {
-            if ($attempt -eq 1 -and (Test-Path $Destination)) {
-                # If Windows still holds the executable image mapped, move it aside first.
-                $oldPath = "$Destination.old"
-                Remove-Item -Path $oldPath -Force -ErrorAction SilentlyContinue
-                try { Move-Item -Path $Destination -Destination $oldPath -Force -ErrorAction Stop } catch { }
-            }
             if ($attempt -eq 5) {
+                Restore-PreviousBinary -BackupPath $backupPath -Destination $Destination
                 throw
             }
             Start-Sleep -Milliseconds (300 * $attempt)
         }
     }
+    return $backupPath
 }
 
-if ($Uninstall) {
-    Write-Host "`n=== Uninstalling AfterTone Plugin ===" -ForegroundColor Cyan
-    Stop-AfterTonePlugin
-
-    if (Test-Path $RunRegPath) {
-        $existingRun = Get-ItemProperty -Path $RunRegPath -Name $RunValueName -ErrorAction SilentlyContinue
-        if ($existingRun) {
-            Remove-ItemProperty -Path $RunRegPath -Name $RunValueName -Force
-            Write-Step "Removed Run on Startup registry entry" "PASS" "Green"
-        }
-    }
-
-    if (Test-Path $ShortcutPath) {
-        Remove-Item -Path $ShortcutPath -Force
-        Write-Step "Removed Start Menu shortcut" "PASS" "Green"
-    }
-
-    if (Test-Path $InstallDir) {
-        Remove-Item -Path $InstallDir -Recurse -Force
-        Write-Step "Removed $InstallDir" "PASS" "Green"
-    } else {
-        Write-Step "$InstallDir not found (already removed)" "INFO" "Gray"
-    }
-
-    Write-Host "`nUninstall complete." -ForegroundColor Green
-    if (-not $IsIexMode) { exit 0 }
-    return
-}
-
-$TempRoot = $null
-$PrevBuildCommit = $env:AFTERTONE_BUILD_COMMIT
-
-try {
-    Write-Host "`n=== AfterTone Plugin Requirement Check ===" -ForegroundColor Cyan
-
-    # 1. Windows OS Check
-    if ($env:OS -ne "Windows_NT") {
-        Stop-Install "This installer targets Windows (detected OS: $env:OS)."
-    }
-    Write-Step "Operating System: Windows ($env:PROCESSOR_ARCHITECTURE)" "PASS" "Green"
-
-    # Refresh PATH so newly installed Rust/Cargo, git, or yt-dlp are picked up.
-    Update-ProcessPath
-
-    # 2. Resolve source directory (supports both local .\install.ps1 and `irm ... | iex`)
-    $SourceDir = $PSScriptRoot
-    $IsLocalRepo = (-not [string]::IsNullOrWhiteSpace($SourceDir)) -and (Test-Path (Join-Path $SourceDir "Cargo.toml"))
-
-    if (-not $IsLocalRepo) {
-        $TempRoot = Join-Path $env:TEMP ("aftertone-plugin-install-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
-        New-Item -ItemType Directory -Force -Path $TempRoot | Out-Null
-        Write-Step "Remote/iex mode: fetching source from $RepoUrl ($Branch)..." "INFO" "Cyan"
-
-        $fetched = $false
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($gitCmd) {
-            $cloneDir = Join-Path $TempRoot "repo"
-            $gitCode = Invoke-NativeVisible "git" @("clone", "--depth", "1", "--branch", $Branch, "$RepoUrl.git", $cloneDir)
-            if ($gitCode -eq 0 -and (Test-Path (Join-Path $cloneDir "Cargo.toml"))) {
-                $SourceDir = $cloneDir
-                $fetched = $true
-            } else {
-                Write-Step "git clone failed; falling back to GitHub ZIP download..." "WARN" "Yellow"
-            }
-        }
-
-        if (-not $fetched) {
-            $zipUrl = "$RepoUrl/archive/refs/heads/$Branch.zip"
-            $zipPath = Join-Path $TempRoot "source.zip"
-            $extractDir = Join-Path $TempRoot "extracted"
-            if (-not (Save-RemoteFile $zipUrl $zipPath)) {
-                Stop-Install "Failed to download source archive from $zipUrl"
-            }
-            Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
-            Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
-            $extracted = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
-            if (-not $extracted -or -not (Test-Path (Join-Path $extracted.FullName "Cargo.toml"))) {
-                Stop-Install "Downloaded source archive did not contain Cargo.toml"
-            }
-            $SourceDir = $extracted.FullName
-        }
-
-        Write-Step "Source ready at $SourceDir" "PASS" "Green"
-    }
-
-    # 3. Check Rust / Cargo (if building)
-    $PrebuiltExe = Join-Path $SourceDir "target\release\$ExeName"
-    $NeedsBuild = (-not $SkipBuild) -or (-not (Test-Path $PrebuiltExe))
-    $CargoCmd = Get-Command "cargo" -ErrorAction SilentlyContinue
-    $RustcCmd = Get-Command "rustc" -ErrorAction SilentlyContinue
-
-    if ($NeedsBuild) {
-        if (-not $CargoCmd -or -not $RustcCmd) {
-            Write-Host "Install Rust via: winget install Rustlang.Rustup" -ForegroundColor Yellow
-            Stop-Install "Rust toolchain (cargo / rustc) is not installed or not on PATH."
-        }
-        $rustcRes = Invoke-NativeQuiet "rustc" @("--version")
-        Write-Step "Rust toolchain: $($rustcRes.Output)" "PASS" "Green"
-    } else {
-        Write-Step "Using existing binary: $PrebuiltExe" "PASS" "Green"
-    }
-
-    # 4. Check yt-dlp (required for YouTube fallback)
-    $YtDlpCmd = Get-Command "yt-dlp" -ErrorAction SilentlyContinue
-    if (-not $YtDlpCmd) {
-        Write-Step "yt-dlp not found on PATH (needed for YouTube fallback)." "WARN" "Yellow"
-        $winget = Get-Command "winget" -ErrorAction SilentlyContinue
-        if ($winget -and [Environment]::UserInteractive) {
-            try {
-                $reply = Read-Host "Install yt-dlp automatically with winget? [Y/n]"
-                if ([string]::IsNullOrWhiteSpace($reply) -or $reply -match "^[Yy]") {
-                    $null = Invoke-NativeVisible "winget" @("install", "--id", "yt-dlp.yt-dlp", "-e", "--accept-source-agreements", "--accept-package-agreements")
-                    Update-ProcessPath
-                    $YtDlpCmd = Get-Command "yt-dlp" -ErrorAction SilentlyContinue
-                }
-            } catch { }
-        }
-        if (-not $YtDlpCmd) {
-            Write-Step "yt-dlp is still missing. JioSaavn 320kbps will work, but YouTube fallback requires yt-dlp on PATH." "WARN" "Yellow"
-        }
-    }
-    if ($YtDlpCmd) {
-        $ytRes = Invoke-NativeQuiet "yt-dlp" @("--version")
-        Write-Step "yt-dlp: $($ytRes.Output) ($($YtDlpCmd.Source))" "PASS" "Green"
-    }
-
-    # 5. Check Tailscale (optional)
-    $TailscaleIp = $null
-    $TailscaleCmd = Get-Command "tailscale" -ErrorAction SilentlyContinue
-    if ($TailscaleCmd) {
-        $tsRes = Invoke-NativeQuiet "tailscale" @("status", "--json")
-        if ($tsRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($tsRes.Output)) {
-            try {
-                $tsJson = $tsRes.Output | ConvertFrom-Json
-                if ($tsJson.BackendState -eq "Running" -and $tsJson.Self.Online -ne $false) {
-                    $TailscaleIp = $tsJson.Self.TailscaleIPs | Where-Object { $_ -match '^100\.' } | Select-Object -First 1
-                }
-            } catch { }
-        }
-    }
-    if ($TailscaleIp) {
-        Write-Step "Tailscale connected: $TailscaleIp (stream URLs will route through Tailscale)" "PASS" "Green"
-    } else {
-        Write-Step "Tailscale not connected (will use 127.0.0.1)" "INFO" "Gray"
-    }
-
-    # 6. Resolve current commit SHA for auto-updater tracking
-    $CommitSha = $null
-    if (Test-Path (Join-Path $SourceDir ".git")) {
-        $gitShaRes = Invoke-NativeQuiet "git" @("-C", $SourceDir, "rev-parse", "HEAD")
-        if ($gitShaRes.ExitCode -eq 0 -and $gitShaRes.Output -match '^[0-9a-fA-F]{7,40}$') {
-            $CommitSha = $gitShaRes.Output.Trim()
-        }
-    }
-    if (-not $CommitSha) {
-        $CommitSha = Get-LatestCommitSha $RepoUrl $Branch
-    }
-    if ($CommitSha) {
-        Write-Step "Tracking commit: $($CommitSha.Substring(0, 7))" "INFO" "Gray"
-    }
-
-    # 7. Build Release Binary (with 1 retry for transient Windows file locks)
-    if ($NeedsBuild) {
-        Write-Host "`n=== Building Release Binary ===" -ForegroundColor Cyan
-        Push-Location $SourceDir
+function Restore-PreviousBinary([string]$BackupPath, [string]$Destination, [switch]$Restart) {
+    if ($BackupPath -and (Test-Path -LiteralPath $BackupPath)) {
         try {
-            Stop-AfterTonePlugin
-            if ($CommitSha) {
-                $env:AFTERTONE_BUILD_COMMIT = $CommitSha
+            if (Test-Path -LiteralPath $Destination) {
+                Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
             }
-            $buildCode = Invoke-NativeVisible "cargo" @("build", "--release")
-            if ($buildCode -ne 0) {
-                Write-Step "Build hit an error; retrying once after brief pause..." "WARN" "Yellow"
-                Start-Sleep -Seconds 2
-                $buildCode = Invoke-NativeVisible "cargo" @("build", "--release")
+            Move-Item -LiteralPath $BackupPath -Destination $Destination -Force -ErrorAction Stop
+            Write-Step "Rolled back to previous executable." "INFO" "Yellow"
+            if ($Restart) {
+                $workDir = Split-Path -Parent $Destination
+                Start-Process -FilePath $Destination -WorkingDirectory $workDir | Out-Null
+                Write-Step "Restarted previous executable." "INFO" "Yellow"
             }
-            if ($buildCode -ne 0) {
-                Stop-Install "cargo build --release failed (exit code $buildCode)." $buildCode
-            }
-        } finally {
-            Pop-Location
+        } catch {
+            Write-Step "Could not roll back $BackupPath -> $Destination`: $_" "WARN" "Yellow"
         }
     }
+}
 
-    if (-not (Test-Path $PrebuiltExe)) {
-        Stop-Install "Release binary not found at $PrebuiltExe"
+function Test-HealthPayload($Payload, [string]$ExpectedCommit = "") {
+    if ($null -eq $Payload) {
+        return $false
     }
-
-    # 8. Install to %APPDATA%\aftertone
-    Write-Host "`n=== Installing to $InstallDir ===" -ForegroundColor Cyan
-    Stop-AfterTonePlugin
-
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    Copy-WithRetry -Source $PrebuiltExe -Destination $InstalledExe
-
-    if ($CommitSha) {
-        Set-Content -Path (Join-Path $InstallDir "commit.txt") -Value $CommitSha -Encoding Ascii -NoNewline
+    $props = $Payload.PSObject.Properties.Name
+    if (-not ($props -contains "host") -or [string]::IsNullOrWhiteSpace([string]$Payload.host)) {
+        return $false
     }
-
-    foreach ($extra in @("README.md", "LICENSE")) {
-        $src = Join-Path $SourceDir $extra
-        if (Test-Path $src) {
-            Copy-Item -Path $src -Destination (Join-Path $InstallDir $extra) -Force
+    if (($props -contains "ok") -and ($Payload.ok -eq $false)) {
+        return $false
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedCommit) -and ($props -contains "commit") -and -not [string]::IsNullOrWhiteSpace([string]$Payload.commit)) {
+        $actual = ([string]$Payload.commit).Trim().ToLowerInvariant()
+        $expected = $ExpectedCommit.Trim().ToLowerInvariant()
+        if ($actual -ne "unknown" -and -not ($actual.StartsWith($expected) -or $expected.StartsWith($actual))) {
+            return $false
         }
     }
-    $iconSrc = Join-Path $SourceDir "assets\aftertone.ico"
-    $InstalledIcon = Join-Path $InstallDir "aftertone.ico"
-    if (Test-Path $iconSrc) {
-        Copy-Item -Path $iconSrc -Destination $InstalledIcon -Force
-    }
-    Write-Step "Installed $InstalledExe" "PASS" "Green"
+    return $true
+}
 
-    # 9. Start Menu Shortcut
+function Get-PortOwner([int]$TargetPort) {
+    if (Get-Command "Get-NetTCPConnection" -ErrorAction SilentlyContinue) {
+        $conn = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($conn) {
+            $owner = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
+            return [PSCustomObject]@{
+                Pid  = [int]$conn.OwningProcess
+                Name = if ($owner) { $owner.ProcessName } else { "unknown" }
+            }
+        }
+    }
+    return $null
+}
+
+function Get-HealthResponse([string[]]$Urls, [string]$ExpectedCommit = "") {
+    foreach ($url in $Urls) {
+        try {
+            $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+            if ($resp.StatusCode -eq 200 -and -not [string]::IsNullOrWhiteSpace($resp.Content)) {
+                $payload = $resp.Content | ConvertFrom-Json
+                if (Test-HealthPayload -Payload $payload -ExpectedCommit $ExpectedCommit) {
+                    return $payload
+                }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Show-LogTail([string]$Path, [int]$Lines = 20) {
+    if (Test-Path -LiteralPath $Path) {
+        Write-Host "`n--- Last $Lines lines of $Path ---" -ForegroundColor Yellow
+        Get-Content -LiteralPath $Path -Tail $Lines -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
+        Write-Host "--- End log ---`n" -ForegroundColor Yellow
+    }
+}
+
+function Invoke-AfterToneInstall {
     try {
-        $wsh = New-Object -ComObject WScript.Shell
-        $sc = $wsh.CreateShortcut($ShortcutPath)
-        $sc.TargetPath = $InstalledExe
-        $sc.WorkingDirectory = $InstallDir
-        $sc.Description = "AfterTone BitChord Addon"
-        if (Test-Path $InstalledIcon) {
-            $sc.IconLocation = "$InstalledIcon,0"
-        }
-        $sc.Save()
-        Write-Step "Created Start Menu shortcut: $ShortcutPath" "PASS" "Green"
+        $Port = Resolve-InstallPort -RequestedPort $Port -EnvPortValue $env:AFTERTONE_PLUGIN_PORT
     } catch {
-        Write-Step "Could not create Start Menu shortcut: $_" "WARN" "Yellow"
+        Stop-Install $_.Exception.Message
     }
 
-    # 10. Optional Run on Startup
-    if ($Startup) {
-        New-Item -Path $RunRegPath -Force | Out-Null
-        Set-ItemProperty -Path $RunRegPath -Name $RunValueName -Value "`"$InstalledExe`""
-        Write-Step "Enabled Run on Startup in HKCU Run registry" "PASS" "Green"
+    if ($Uninstall) {
+        Write-Host "`n=== Uninstalling AfterTone Plugin ===" -ForegroundColor Cyan
+        $null = Stop-AfterTonePlugin
+
+        if (Test-Path -LiteralPath $RunRegPath) {
+            $existingRun = Get-ItemProperty -Path $RunRegPath -Name $RunValueName -ErrorAction SilentlyContinue
+            if ($existingRun) {
+                Remove-ItemProperty -Path $RunRegPath -Name $RunValueName -Force
+                Write-Step "Removed Run on Startup registry entry" "PASS" "Green"
+            }
+        }
+
+        if (Test-Path -LiteralPath $ShortcutPath) {
+            Remove-Item -LiteralPath $ShortcutPath -Force
+            Write-Step "Removed Start Menu shortcut" "PASS" "Green"
+        }
+
+        if (Test-Path -LiteralPath $InstallDir) {
+            # Only remove files owned by aftertone-plugin so unrelated files (e.g. settings.json) are preserved.
+            $ownedFiles = @($ExeName, "aftertone.ico", "commit.txt", "README.md", "LICENSE", "aftertone.log")
+            foreach ($name in $ownedFiles) {
+                $target = Join-Path $InstallDir $name
+                if (Test-Path -LiteralPath $target) {
+                    Remove-Item -LiteralPath $target -Force -ErrorAction Stop
+                }
+            }
+            Get-ChildItem -LiteralPath $InstallDir -Filter "$ExeName*.old" -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+
+            $remainingFiles = Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+            if (-not $remainingFiles) {
+                Remove-Item -LiteralPath $InstallDir -Force
+                Write-Step "Removed $InstallDir" "PASS" "Green"
+            } else {
+                Write-Step "Removed AfterTone Plugin files (preserved unrelated files in $InstallDir)" "PASS" "Green"
+            }
+        } else {
+            Write-Step "$InstallDir not found (already removed)" "INFO" "Gray"
+        }
+
+        Write-Host "`nUninstall complete." -ForegroundColor Green
+        if (-not $IsIexMode) { exit 0 }
+        return
     }
 
-    # 11. Launch in background & verify
-    Write-Host "`n=== Starting Background Tray App ===" -ForegroundColor Cyan
-    $appProc = Start-Process -FilePath $InstalledExe -WorkingDirectory $InstallDir -PassThru
+    $TempRoot = $null
+    $PrevBuildCommit = $env:AFTERTONE_BUILD_COMMIT
+    $BackupExePath = $null
+    $WasPreviouslyRunning = $false
+    $EffectiveRef = if (-not [string]::IsNullOrWhiteSpace($Ref)) { $Ref.Trim() } else { $Branch }
+    $IsPinnedRef = (-not [string]::IsNullOrWhiteSpace($Ref)) -and ($Ref.Trim() -ne "")
 
-    $expectedHost = if ($TailscaleIp) { "${TailscaleIp}:${Port}" } else { "127.0.0.1:${Port}" }
-    $healthUrls = @("http://127.0.0.1:${Port}/healthz")
-    if ($TailscaleIp) {
-        $healthUrls = @("http://${TailscaleIp}:${Port}/healthz", "http://127.0.0.1:${Port}/healthz")
-    }
+    try {
+        Write-Host "`n=== AfterTone Plugin Requirement Check ===" -ForegroundColor Cyan
 
-    $healthy = $false
-    $healthInfo = $null
-    for ($i = 0; $i -lt 20; $i++) {
-        Start-Sleep -Milliseconds 300
-        foreach ($url in $healthUrls) {
+        # Step 1: Operating system and architecture validation
+        if ($env:OS -ne "Windows_NT") {
+            Stop-Install "This installer targets Windows (detected OS: $env:OS)."
+        }
+        $arch = $env:PROCESSOR_ARCHITECTURE
+        $supportedArches = @("AMD64", "ARM64", "x86")
+        if ($supportedArches -notcontains $arch) {
+            Stop-Install "Unsupported Windows architecture: $arch (supported: $($supportedArches -join ', '))."
+        }
+        Write-Step "Operating System: Windows ($arch), Port: $Port" "PASS" "Green"
+
+        if (-not $IsPinnedRef) {
+            Write-Step "Installing from unpinned branch '$EffectiveRef'. Pass -Ref <commit-sha|tag> to pin." "WARN" "Yellow"
+        } else {
+            Write-Step "Pinned ref: $EffectiveRef" "INFO" "Cyan"
+        }
+
+        # Step 2: Refresh PATH while preserving existing process-specific entries
+        Update-ProcessPath
+
+        # Step 3: Locate Cargo.toml (local repo or remote/iex clone/ZIP)
+        $RepoRoot = $PSScriptRoot
+        $ManifestDir = Find-CargoManifestDir -RootDir $RepoRoot
+        $CommitSha = $null
+
+        if (-not $ManifestDir) {
+            $TempRoot = Join-Path $env:TEMP ("aftertone-plugin-install-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+            New-Item -ItemType Directory -Force -Path $TempRoot | Out-Null
+            Write-Step "Remote/iex mode: fetching $RepoUrl ($EffectiveRef)..." "INFO" "Cyan"
+
+            $fetched = $false
+            $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+            if ($gitCmd -and -not ($EffectiveRef -match '^[0-9a-fA-F]{40}$')) {
+                $cloneDir = Join-Path $TempRoot "repo"
+                $gitCode = Invoke-NativeVisible "git" @("clone", "--depth", "1", "--branch", $EffectiveRef, "$RepoUrl.git", $cloneDir)
+                if ($gitCode -eq 0) {
+                    $ManifestDir = Find-CargoManifestDir -RootDir $cloneDir
+                    if (-not $ManifestDir) {
+                        Stop-Install "Repository cloned from $RepoUrl ($EffectiveRef), but Cargo.toml was not found at the root or one subdirectory deep."
+                    }
+                    $RepoRoot = $cloneDir
+                    $fetched = $true
+                } else {
+                    Write-Step "git clone failed (exit code $gitCode); falling back to GitHub ZIP download..." "WARN" "Yellow"
+                }
+            }
+
+            if (-not $fetched) {
+                # Fetch exact commit SHA BEFORE downloading so ZIP contents match recorded commit.
+                $CommitSha = Get-LatestCommitSha -RepoUrl $RepoUrl -GitRef $EffectiveRef
+                $archiveRef = if ($CommitSha) { $CommitSha } else { $EffectiveRef }
+                $zipUrl = "$RepoUrl/archive/$archiveRef.zip"
+                $zipPath = Join-Path $TempRoot "source.zip"
+                $extractDir = Join-Path $TempRoot "extracted"
+                if (-not (Save-RemoteFile $zipUrl $zipPath)) {
+                    Stop-Install "Failed to download source archive from $zipUrl"
+                }
+                Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+                Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+                $extracted = Get-ChildItem -LiteralPath $extractDir -Directory | Select-Object -First 1
+                if (-not $extracted) {
+                    Stop-Install "Downloaded archive from $zipUrl extracted no directory."
+                }
+                $ManifestDir = Find-CargoManifestDir -RootDir $extracted.FullName
+                if (-not $ManifestDir) {
+                    Stop-Install "Downloaded archive from $zipUrl did not contain Cargo.toml at the root or one subdirectory deep."
+                }
+                $RepoRoot = $extracted.FullName
+            }
+
+            Write-Step "Source ready at $ManifestDir" "PASS" "Green"
+        }
+
+        # Step 4: Toolchain checks (rustc, cargo, MSVC Build Tools)
+        $targetDir = Resolve-CargoTargetDir -ManifestDir $ManifestDir
+        $builtExe = Join-Path $targetDir "release\$ExeName"
+        $NeedsBuild = (-not $SkipBuild) -or (-not (Test-Path -LiteralPath $builtExe))
+
+        if ($NeedsBuild) {
+            if (-not (Get-Command "cargo" -ErrorAction SilentlyContinue) -or -not (Get-Command "rustc" -ErrorAction SilentlyContinue)) {
+                Write-Host "Install Rust via: winget install Rustlang.Rustup" -ForegroundColor Yellow
+                Stop-Install "Rust toolchain (cargo / rustc) is not installed or not on PATH."
+            }
+            $rustcRes = Invoke-NativeQuiet "rustc" @("--version")
+            if ($rustcRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($rustcRes.Output)) {
+                Write-Host "Run: rustup default stable" -ForegroundColor Yellow
+                Stop-Install "rustc --version failed (no default Rust toolchain configured)."
+            }
+            Write-Step "Rust toolchain: $($rustcRes.Output)" "PASS" "Green"
+
+            if (-not (Test-MsvcBuildTools)) {
+                Write-Host 'Install MSVC Build Tools via: winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"' -ForegroundColor Yellow
+                Stop-Install "MSVC C++ Build Tools (link.exe) not found."
+            }
+            Write-Step "MSVC Build Tools: available" "PASS" "Green"
+        } else {
+            Write-Step "Using existing binary: $builtExe" "PASS" "Green"
+        }
+
+        # Step 5: Check yt-dlp (for YouTube fallback)
+        $YtDlpCmd = Get-Command "yt-dlp" -ErrorAction SilentlyContinue
+        if (-not $YtDlpCmd) {
+            Write-Step "yt-dlp not found on PATH (needed for YouTube fallback)." "WARN" "Yellow"
+            $winget = Get-Command "winget" -ErrorAction SilentlyContinue
+            if ($winget -and [Environment]::UserInteractive) {
+                try {
+                    $reply = Read-Host "Install yt-dlp automatically with winget? [Y/n]"
+                    if ([string]::IsNullOrWhiteSpace($reply) -or $reply -match "^[Yy]") {
+                        $null = Invoke-NativeVisible "winget" @("install", "--id", "yt-dlp.yt-dlp", "-e", "--accept-source-agreements", "--accept-package-agreements")
+                        Update-ProcessPath
+                        $YtDlpCmd = Get-Command "yt-dlp" -ErrorAction SilentlyContinue
+                    }
+                } catch { }
+            }
+            if (-not $YtDlpCmd) {
+                Write-Step "yt-dlp is still missing. JioSaavn 320kbps will work, but YouTube fallback requires yt-dlp on PATH." "WARN" "Yellow"
+            }
+        }
+        if ($YtDlpCmd) {
+            $ytRes = Invoke-NativeQuiet "yt-dlp" @("--version")
+            Write-Step "yt-dlp: $($ytRes.Output) ($($YtDlpCmd.Source))" "PASS" "Green"
+        }
+
+        # Step 6: Resolve commit SHA for build metadata and health verification
+        if (-not $CommitSha -and (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) {
+            $gitShaRes = Invoke-NativeQuiet "git" @("-C", $RepoRoot, "rev-parse", "HEAD")
+            if ($gitShaRes.ExitCode -eq 0 -and $gitShaRes.Output -match '^[0-9a-fA-F]{7,40}$') {
+                $CommitSha = $gitShaRes.Output.Trim()
+            }
+        }
+        if (-not $CommitSha) {
+            $CommitSha = Get-LatestCommitSha -RepoUrl $RepoUrl -GitRef $EffectiveRef
+        }
+        if ($CommitSha) {
+            Write-Step "Tracking commit: $($CommitSha.Substring(0, 7))" "INFO" "Gray"
+        }
+
+        # Step 7: Build release binary (with 1 retry for transient Windows file locks)
+        if ($NeedsBuild) {
+            Write-Host "`n=== Building Release Binary ===" -ForegroundColor Cyan
+            Push-Location -LiteralPath $ManifestDir
             try {
-                $hz = Invoke-RestMethod -Uri $url -TimeoutSec 2
-                if ($hz.ok) {
-                    $healthy = $true
-                    $healthInfo = $hz
+                $WasPreviouslyRunning = (Stop-AfterTonePlugin) -or $WasPreviouslyRunning
+                if ($CommitSha) {
+                    $env:AFTERTONE_BUILD_COMMIT = $CommitSha
+                }
+                $buildCode = Invoke-NativeVisible "cargo" @("build", "--release")
+                if ($buildCode -ne 0) {
+                    Write-Step "Build hit an error (exit code $buildCode); retrying once after brief pause..." "WARN" "Yellow"
+                    Start-Sleep -Seconds 2
+                    $buildCode = Invoke-NativeVisible "cargo" @("build", "--release")
+                }
+                if ($buildCode -ne 0) {
+                    Stop-Install "cargo build --release failed (exit code $buildCode)." $buildCode
+                }
+            } finally {
+                Pop-Location
+            }
+            $targetDir = Resolve-CargoTargetDir -ManifestDir $ManifestDir
+            $builtExe = Join-Path $targetDir "release\$ExeName"
+        }
+
+        if (-not (Test-Path -LiteralPath $builtExe)) {
+            Stop-Install "Release binary not found at $builtExe"
+        }
+
+        # Step 8: Stop running instance, check port conflicts, back up & copy binary
+        Write-Host "`n=== Installing to $InstallDir ===" -ForegroundColor Cyan
+        $WasPreviouslyRunning = (Stop-AfterTonePlugin) -or $WasPreviouslyRunning
+
+        $portOwner = Get-PortOwner -TargetPort $Port
+        if ($portOwner) {
+            Stop-Install "Port $Port is already in use by '$($portOwner.Name)' (PID $($portOwner.Pid)). Stop that process or pass -Port <other-port>."
+        }
+
+        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+        $BackupExePath = Backup-AndCopyBinary -Source $builtExe -Destination $InstalledExe
+
+        $srcHash = (Get-FileHash -LiteralPath $builtExe -Algorithm SHA256).Hash
+        $dstHash = (Get-FileHash -LiteralPath $InstalledExe -Algorithm SHA256).Hash
+        if ($srcHash -ne $dstHash) {
+            Restore-PreviousBinary -BackupPath $BackupExePath -Destination $InstalledExe -Restart:$WasPreviouslyRunning
+            Stop-Install "Installed binary SHA-256 mismatch (expected $srcHash, got $dstHash)."
+        }
+
+        if ($NeedsBuild -and $CommitSha) {
+            Set-Content -LiteralPath (Join-Path $InstallDir "commit.txt") -Value $CommitSha -Encoding Ascii -NoNewline
+        }
+
+        foreach ($extra in @("README.md", "LICENSE")) {
+            $src = Join-Path $RepoRoot $extra
+            if (Test-Path -LiteralPath $src) {
+                Copy-Item -LiteralPath $src -Destination (Join-Path $InstallDir $extra) -Force
+            }
+        }
+        $iconSrc = Join-Path $ManifestDir "assets\aftertone.ico"
+        if (-not (Test-Path -LiteralPath $iconSrc)) {
+            $iconSrc = Join-Path $RepoRoot "assets\aftertone.ico"
+        }
+        if (Test-Path -LiteralPath $iconSrc) {
+            Copy-Item -LiteralPath $iconSrc -Destination $InstalledIcon -Force
+        }
+        Write-Step "Installed $InstalledExe (SHA-256: $($dstHash.Substring(0, 12))...)" "PASS" "Green"
+
+        # Step 9: Launch & verify health check matches launched instance
+        Write-Host "`n=== Starting Background Tray App ===" -ForegroundColor Cyan
+        $launchArgs = if ($Port -ne 59876) { @("--port", "$Port") } else { @() }
+        $startParams = @{
+            FilePath         = $InstalledExe
+            WorkingDirectory = $InstallDir
+            PassThru         = $true
+        }
+        if ($launchArgs.Count -gt 0) {
+            $startParams.ArgumentList = $launchArgs
+        }
+        $appProc = Start-Process @startParams
+
+        $healthUrls = @("http://127.0.0.1:${Port}/healthz")
+        $healthInfo = $null
+        $ownerMatched = $false
+
+        $expectedHealthCommit = if ($NeedsBuild) { $CommitSha } else { "" }
+
+        for ($i = 0; $i -lt 25; $i++) {
+            Start-Sleep -Milliseconds 300
+            $candidateHealth = Get-HealthResponse -Urls $healthUrls -ExpectedCommit $expectedHealthCommit
+            if ($candidateHealth) {
+                $owner = Get-PortOwner -TargetPort $Port
+                $liveSameName = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
+                if (($owner -and $owner.Pid -eq $appProc.Id) -or ($expectedHealthCommit -and $candidateHealth.commit) -or ($owner -and ($liveSameName.Id -contains $owner.Pid))) {
+                    $healthInfo = $candidateHealth
+                    $ownerMatched = $true
                     break
                 }
-            } catch { }
+            }
+            if ($appProc.HasExited) {
+                # Give a brief grace window in case the app detached/relaunched itself.
+                Start-Sleep -Milliseconds 700
+                $relaunchHealth = Get-HealthResponse -Urls $healthUrls -ExpectedCommit $expectedHealthCommit
+                $owner = Get-PortOwner -TargetPort $Port
+                $liveSameName = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
+                if ($relaunchHealth -and $owner -and ($liveSameName.Id -contains $owner.Pid)) {
+                    $healthInfo = $relaunchHealth
+                    $ownerMatched = $true
+                    break
+                }
+                Show-LogTail -Path $LogFilePath -Lines 20
+                Restore-PreviousBinary -BackupPath $BackupExePath -Destination $InstalledExe -Restart:$WasPreviouslyRunning
+                Stop-Install "AfterTone Plugin exited immediately (exit code $($appProc.ExitCode))."
+            }
         }
-        if ($healthy) { break }
-    }
 
-    if ($healthy) {
-        $shownHost = if ($healthInfo.host) { $healthInfo.host } else { $expectedHost }
+        if (-not $healthInfo -or -not $ownerMatched) {
+            try {
+                if (-not $appProc.HasExited) { Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue }
+            } catch { }
+            Show-LogTail -Path $LogFilePath -Lines 20
+            Restore-PreviousBinary -BackupPath $BackupExePath -Destination $InstalledExe -Restart:$WasPreviouslyRunning
+            Stop-Install "Health check failed on port $Port. Installation aborted and rolled back."
+        }
+
+        # Remove backup only after the new binary is verified healthy.
+        if ($BackupExePath -and (Test-Path -LiteralPath $BackupExePath)) {
+            Remove-Item -LiteralPath $BackupExePath -Force -ErrorAction SilentlyContinue
+        }
+
+        $shownHost = if ($healthInfo.host) { $healthInfo.host } else { "127.0.0.1:${Port}" }
         $shortCommit = if ($healthInfo.commit -and $healthInfo.commit.Length -ge 7) { $healthInfo.commit.Substring(0, 7) } else { "unknown" }
-        Write-Step "Background tray server is running (PID $($appProc.Id), commit $shortCommit)!" "PASS" "Green"
-        $expectedHost = $shownHost
-    } else {
-        Write-Step "App launched (PID $($appProc.Id)); if port $Port was slow to bind, check the Windows hidden app icons tray." "WARN" "Yellow"
-    }
+        Write-Step "Background tray server is running and healthy (commit $shortCommit)!" "PASS" "Green"
 
-    Write-Host "`nBitChord Addon Manifest URL:" -ForegroundColor Cyan
-    Write-Host "  http://${expectedHost}/manifest.json" -ForegroundColor White
-    Write-Host "`nTip: Right-click or left-click the AfterTone icon in Windows hidden app icons to Copy URL, Check for Updates, or toggle 'Run on Startup'." -ForegroundColor Gray
-} finally {
-    if ($null -eq $PrevBuildCommit) {
-        Remove-Item Env:AFTERTONE_BUILD_COMMIT -ErrorAction SilentlyContinue
-    } else {
-        $env:AFTERTONE_BUILD_COMMIT = $PrevBuildCommit
+        # Step 10: Create Start Menu shortcut (only after health check passes)
+        try {
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($ShortcutPath)
+            $sc.TargetPath = $InstalledExe
+            $sc.WorkingDirectory = $InstallDir
+            $sc.Description = "AfterTone BitChord Addon"
+            if ($Port -ne 59876) {
+                $sc.Arguments = "--port $Port"
+            }
+            if (Test-Path -LiteralPath $InstalledIcon) {
+                $sc.IconLocation = "$InstalledIcon,0"
+            }
+            $sc.Save()
+            Write-Step "Created Start Menu shortcut: $ShortcutPath" "PASS" "Green"
+        } catch {
+            Write-Step "Could not create Start Menu shortcut: $_" "WARN" "Yellow"
+        }
+
+        # Step 11: Optional Run on Startup (only after health check passes)
+        if ($Startup) {
+            New-Item -Path $RunRegPath -Force | Out-Null
+            $runValue = if ($Port -ne 59876) { "`"$InstalledExe`" --port $Port" } else { "`"$InstalledExe`"" }
+            Set-ItemProperty -Path $RunRegPath -Name $RunValueName -Value $runValue
+            Write-Step "Enabled Run on Startup in HKCU Run registry" "PASS" "Green"
+        }
+
+        Write-Host "`nBitChord Addon Manifest URL:" -ForegroundColor Cyan
+        Write-Host "  http://${shownHost}/manifest.json" -ForegroundColor White
+        Write-Host "`nTip: Right-click or left-click the AfterTone icon in Windows hidden app icons to Copy URL, Check for Updates, or toggle 'Run on Startup'." -ForegroundColor Gray
+    } finally {
+        if ($null -eq $PrevBuildCommit) {
+            Remove-Item Env:AFTERTONE_BUILD_COMMIT -ErrorAction SilentlyContinue
+        } else {
+            $env:AFTERTONE_BUILD_COMMIT = $PrevBuildCommit
+        }
+        if ($TempRoot -and (Test-Path -LiteralPath $TempRoot)) {
+            Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
-    if ($TempRoot -and (Test-Path $TempRoot)) {
-        Remove-Item -Path $TempRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
+}
+
+if ($env:AFTERTONE_INSTALL_DOTSOURCE -ne "1") {
+    Invoke-AfterToneInstall
 }
