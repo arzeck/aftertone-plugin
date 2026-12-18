@@ -10,7 +10,9 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use aftertone_plugin::audio::des_cipher::decrypt_saavn_media_url;
-use aftertone_plugin::audio::stream_resolver::{is_youtube_video_id, StreamSource};
+use aftertone_plugin::audio::stream_resolver::{
+    build_validated_youtube_url, is_allowed_youtube_url, is_youtube_video_id, StreamSource,
+};
 use aftertone_plugin::audio::StreamResolver;
 use aftertone_plugin::network::{is_loopback_host, is_tailscale_cgnat, parse_tailscale_status_json};
 use aftertone_plugin::server::{build_router, AppState, CachedTrack};
@@ -34,6 +36,25 @@ fn test_youtube_video_id_validation() {
     assert!(!is_youtube_video_id("saavn:12345"));
     assert!(!is_youtube_video_id("short"));
     assert!(!is_youtube_video_id("too_long_video_id"));
+    assert!(!is_youtube_video_id("--exec=calc"));
+
+    assert_eq!(
+        build_validated_youtube_url("dQw4w9WgXcQ").as_deref(),
+        Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    );
+    assert!(build_validated_youtube_url("--exec=calc").is_none());
+    assert!(is_allowed_youtube_url(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    ));
+    assert!(is_allowed_youtube_url(
+        "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+    ));
+    assert!(!is_allowed_youtube_url(
+        "http://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    ));
+    assert!(!is_allowed_youtube_url(
+        "https://evil.example/watch?v=dQw4w9WgXcQ"
+    ));
 }
 
 #[test]

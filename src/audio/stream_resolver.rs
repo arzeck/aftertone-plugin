@@ -201,22 +201,19 @@ impl StreamResolver {
     /// Resolves YouTube audio stream URL using yt-dlp with player client extraction.
     pub async fn resolve_youtube_stream_url(video_id: &str) -> Option<ResolvedStream> {
         let clean_id = video_id.trim();
-        if clean_id.is_empty() {
-            return None;
-        }
+        let yt_url = build_validated_youtube_url(clean_id)?;
 
-        let yt_url = format!("https://www.youtube.com/watch?v={}", clean_id);
         let mut cmd = Command::new("yt-dlp");
         cmd.args([
             "--force-ipv4",
             "--no-playlist",
             "--no-warnings",
-            "--no-check-certificates",
             "-g",
             "-f",
             "140/251/ba/bestaudio",
             "--extractor-args",
             "youtube:player_client=visionos,android_creator,web_creator",
+            "--",
             &yt_url,
         ]);
         #[cfg(windows)]
@@ -243,7 +240,7 @@ impl StreamResolver {
             .or_else(|| lines.iter().find(|l| !l.contains(".m3u8")))
             .or_else(|| lines.first())?;
 
-        if stream_url.starts_with("http") {
+        if stream_url.starts_with("http://") || stream_url.starts_with("https://") {
             Some(Self::build_youtube_stream((*stream_url).to_string()))
         } else {
             None
@@ -458,6 +455,33 @@ pub fn is_youtube_video_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Validates a YouTube video ID and returns an allowlisted HTTPS watch URL.
+pub fn build_validated_youtube_url(video_id: &str) -> Option<String> {
+    if !is_youtube_video_id(video_id) {
+        return None;
+    }
+    let candidate = format!("https://www.youtube.com/watch?v={}", video_id);
+    if is_allowed_youtube_url(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Returns true only for HTTPS URLs pointing to an allowlisted YouTube host.
+pub fn is_allowed_youtube_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("www.youtube.com" | "youtube.com" | "music.youtube.com")
+    )
 }
 
 fn extract_saavn_artists(song: &serde_json::Value, more_info: &serde_json::Value) -> String {
