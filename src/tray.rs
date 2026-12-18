@@ -212,7 +212,7 @@ mod win {
             }
             EmptyClipboard();
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if hmem == 0 {
+            if hmem.is_null() {
                 CloseClipboard();
                 return false;
             }

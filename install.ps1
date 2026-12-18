@@ -15,7 +15,9 @@
 param(
     [switch]$Startup,
     [switch]$Uninstall,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [string]$RepoUrl = "https://github.com/arzeck/aftertone-plugin",
+    [string]$Branch = "main"
 )
 
 $ErrorActionPreference = "Stop"
@@ -77,8 +79,38 @@ if ($env:OS -ne "Windows_NT") {
 }
 Write-Step "Operating System: Windows ($env:PROCESSOR_ARCHITECTURE)" "PASS" "Green"
 
-# 2. Check Rust / Cargo (if building)
-$PrebuiltExe = Join-Path $PSScriptRoot "target\release\$ExeName"
+# 2. Resolve source directory (supports both local .\install.ps1 and `irm ... | iex`)
+$SourceDir = $PSScriptRoot
+$TempCloneDir = $null
+$IsLocalRepo = (-not [string]::IsNullOrWhiteSpace($SourceDir)) -and (Test-Path (Join-Path $SourceDir "Cargo.toml"))
+
+if (-not $IsLocalRepo) {
+    $TempCloneDir = Join-Path $env:TEMP ("aftertone-plugin-install-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    Write-Step "Remote/iex mode: fetching source from $RepoUrl ($Branch)..." "INFO" "Cyan"
+    $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+        & git clone --depth 1 --branch $Branch "$RepoUrl.git" $TempCloneDir
+        if ($LASTEXITCODE -ne 0) {
+            Write-Step "git clone failed." "FAIL" "Red"
+            exit 1
+        }
+    } else {
+        $zipUrl = "$RepoUrl/archive/refs/heads/$Branch.zip"
+        $zipPath = "$TempCloneDir.zip"
+        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+        Expand-Archive -Path $zipPath -DestinationPath $TempCloneDir -Force
+        Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+        $extracted = Get-ChildItem -Path $TempCloneDir -Directory | Select-Object -First 1
+        if ($extracted) {
+            $TempCloneDir = $extracted.FullName
+        }
+    }
+    $SourceDir = $TempCloneDir
+    Write-Step "Source ready at $SourceDir" "PASS" "Green"
+}
+
+# 3. Check Rust / Cargo (if building)
+$PrebuiltExe = Join-Path $SourceDir "target\release\$ExeName"
 $NeedsBuild = (-not $SkipBuild) -or (-not (Test-Path $PrebuiltExe))
 $CargoCmd = Get-Command "cargo" -ErrorAction SilentlyContinue
 $RustcCmd = Get-Command "rustc" -ErrorAction SilentlyContinue
@@ -137,7 +169,7 @@ if ($TailscaleIp) {
 # 5. Build Release Binary
 if ($NeedsBuild) {
     Write-Host "`n=== Building Release Binary ===" -ForegroundColor Cyan
-    Push-Location $PSScriptRoot
+    Push-Location $SourceDir
     try {
         Stop-AfterTonePlugin
         & cargo build --release
@@ -163,12 +195,12 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -Path $PrebuiltExe -Destination $InstalledExe -Force
 
 foreach ($extra in @("README.md", "LICENSE")) {
-    $src = Join-Path $PSScriptRoot $extra
+    $src = Join-Path $SourceDir $extra
     if (Test-Path $src) {
         Copy-Item -Path $src -Destination (Join-Path $InstallDir $extra) -Force
     }
 }
-$iconSrc = Join-Path $PSScriptRoot "assets\aftertone.ico"
+$iconSrc = Join-Path $SourceDir "assets\aftertone.ico"
 $InstalledIcon = Join-Path $InstallDir "aftertone.ico"
 if (Test-Path $iconSrc) {
     Copy-Item -Path $iconSrc -Destination $InstalledIcon -Force
@@ -225,6 +257,10 @@ if ($healthy) {
     Write-Step "Background tray server is running and healthy!" "PASS" "Green"
 } else {
     Write-Step "App launched; if port $port was slow to bind, check the Windows hidden app icons tray." "WARN" "Yellow"
+}
+
+if ($TempCloneDir -and (Test-Path $TempCloneDir)) {
+    Remove-Item -Path $TempCloneDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "`nBitChord Addon Manifest URL:" -ForegroundColor Cyan

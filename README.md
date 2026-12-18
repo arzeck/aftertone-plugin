@@ -30,6 +30,12 @@ On Windows, `aftertone-plugin.exe` runs silently in the background with **no ter
 
 ## Quick Install (Windows)
 
+### One-line `iex` install (no manual clone needed)
+```powershell
+irm https://raw.githubusercontent.com/arzeck/aftertone-plugin/main/install.ps1 | iex
+```
+
+### Or from a local clone
 Run the installer script from PowerShell. It checks all requirements, builds the release binary, installs to `%APPDATA%\aftertone`, creates a Start Menu shortcut, and launches the background tray app:
 
 ```powershell
