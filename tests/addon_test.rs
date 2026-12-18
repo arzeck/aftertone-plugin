@@ -14,11 +14,14 @@ use aftertone_plugin::audio::stream_resolver::{
     build_validated_youtube_url, is_allowed_youtube_url, is_youtube_video_id, StreamSource,
 };
 use aftertone_plugin::audio::StreamResolver;
-use aftertone_plugin::network::{is_loopback_host, is_tailscale_cgnat, parse_tailscale_status_json};
+use aftertone_plugin::network::{
+    is_loopback_host, is_tailscale_cgnat, parse_tailscale_status_json,
+};
 use aftertone_plugin::server::{build_router, AppState, CachedTrack};
 use aftertone_plugin::tray::{format_startup_command, select_best_ico_image};
 use aftertone_plugin::updater::{
-    is_valid_sha, parse_commit_response, parse_compare_status, short_sha, CompareDecision,
+    is_valid_sha, parse_checksum_file, parse_commit_response, parse_compare_status, sha256_hex,
+    short_sha, verify_sha256, CompareDecision,
 };
 
 #[test]
@@ -85,7 +88,12 @@ async fn test_manifest_and_healthz() {
 
     let res = app
         .clone()
-        .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -312,7 +320,9 @@ async fn test_proxy_range_and_head_requests() {
         "bytes 10-109/1024"
     );
     assert_eq!(
-        res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+        res.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap(),
         "*"
     );
     let body = res.into_body().collect().await.unwrap().to_bytes();
@@ -490,7 +500,10 @@ fn test_updater_sha_and_github_parsers() {
     assert!(!is_valid_sha("unknown"));
     assert!(!is_valid_sha("12345"));
     assert!(!is_valid_sha("zzzzzzz"));
-    assert_eq!(short_sha("30487a5123456789abcdef0123456789abcdef01"), "30487a5");
+    assert_eq!(
+        short_sha("30487a5123456789abcdef0123456789abcdef01"),
+        "30487a5"
+    );
     assert_eq!(short_sha("abc"), "abc");
 
     let commit_json = r#"{
@@ -525,4 +538,38 @@ fn test_updater_sha_and_github_parsers() {
         Some(CompareDecision::Diverged)
     );
     assert_eq!(parse_compare_status(r#"{"status":"unknown"}"#), None);
+
+    // NIST FIPS 180-4 SHA-256 test vectors
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert!(verify_sha256(
+        b"abc",
+        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    ));
+    assert!(!verify_sha256(
+        b"abd",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    ));
+
+    let sums =
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *aftertone-plugin.exe\n";
+    assert_eq!(
+        parse_checksum_file(sums, "aftertone-plugin.exe").as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    assert_eq!(
+        parse_checksum_file(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "aftertone-plugin.exe"
+        )
+        .as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    assert!(parse_checksum_file(sums, "other.exe").is_none());
 }

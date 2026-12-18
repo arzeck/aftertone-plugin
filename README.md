@@ -11,7 +11,7 @@ On Windows, `aftertone-plugin.exe` runs silently in the background with **no ter
 - **Zero-Stutter HTTP 206 Range Proxy**: Downloads each active track once in the background into an LRU RAM buffer (`AudioStreamCache`), serving `HEAD` and sequential `Range` requests straight from memory.
 - **YouTube Fallback**: Concurrently races JioSaavn 320kbps AAC/M4A against `yt-dlp` YouTube audio (`140`/`251`/`bestaudio`) when needed.
 - **Opt-In Tailscale Routing**: Binds to `127.0.0.1:59876` by default for safety. Pass `--tailscale` (or set `AFTERTONE_PLUGIN_TAILSCALE=1`) to bind directly to your Tailscale IPv4 address (`http://<tailscale-ip>:59876/...`) when connected.
-- **Auto Self-Update**: On every startup (release builds), checks GitHub for new commits on `main`, builds the update silently in the background (`%LOCALAPPDATA%\aftertone-update`), swaps the binary, and restarts automatically. Never downgrades local unpushed commits.
+- **Verified Pinned Updates**: Updates are only applied when pinned to an explicit release tag or 40-char commit SHA (`AFTERTONE_PLUGIN_UPDATE_REF`) with a verified **SHA-256** checksum (`AFTERTONE_PLUGIN_UPDATE_SHA256` or a release `.sha256` / `SHA256SUMS` asset). Mutable branch execution is refused.
 - **Windows System Tray App**:
   - Runs completely in the background (no console window in release builds).
   - Tray menu (left-click or right-click icon in Windows hidden app icons):
@@ -74,8 +74,10 @@ aftertone-plugin.exe --no-tray --port 59876
 - `--tailscale` (or `AFTERTONE_PLUGIN_TAILSCALE=1`) — Opt in to binding on your Tailscale IPv4 address when connected
 - `--port <PORT>` (or `AFTERTONE_PLUGIN_PORT`, default `59876`)
 - `--no-tray` — Run in headless console mode without the Windows tray icon
-- `--no-auto-update` (or `AFTERTONE_PLUGIN_NO_UPDATE=1`) — Disable automatic GitHub update checks on startup
-- `AFTERTONE_PLUGIN_REPO` / `AFTERTONE_PLUGIN_BRANCH` — Override the GitHub repository/branch checked for updates (default: `arzeck/aftertone-plugin` / `main`)
+- `--no-auto-update` (or `AFTERTONE_PLUGIN_NO_UPDATE=1`) — Disable automatic update checks on startup
+- `AFTERTONE_PLUGIN_REPO` — Override the GitHub repository (default: `arzeck/aftertone-plugin`)
+- `AFTERTONE_PLUGIN_UPDATE_REF` — Pinned release tag (e.g. `v1.0.1`) or 40-char commit SHA required for updates
+- `AFTERTONE_PLUGIN_UPDATE_SHA256` — Expected 64-char SHA-256 hex digest (required for pinned commit archives; optional override for releases that ship `.sha256` / `SHA256SUMS`)
 
 ---
 
