@@ -1,0 +1,41 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+*.rlib
+*.d
+
+# Native Binaries & Executables
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Environment & Local Secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# IDE & Editor configurations
+.idea/
+.vscode/
+.vs/
+*.suo
+*.user
+*.swp
+*.swo
+*~
+
+# Operating System files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & Temporary files
+*.log
+*.dmp
+*.mdmp
+.cache/
+tmp/
+temp/

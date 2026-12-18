@@ -1,0 +1,44 @@
+[package]
+name = "aftertone-plugin"
+version = "1.0.0"
+edition = "2021"
+description = "BitChord-compatible music addon server powered by AfterTone's JioSaavn 320kbps + YouTube stream resolution and HTTP 206 Range proxy"
+
+[lib]
+name = "aftertone_plugin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aftertone-plugin"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1.40", features = ["full"] }
+axum = "0.7"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+futures-util = "0.3"
+regex = "1.10"
+url = "2.5"
+base64 = "0.22"
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.52"
+features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+tower = { version = "0.4", features = ["util"] }
+http-body-util = "0.1"
