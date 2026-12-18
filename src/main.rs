@@ -17,7 +17,11 @@ use aftertone_plugin::updater::{
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "aftertone-plugin", version, about = "BitChord Addon powered by AfterTone")]
+#[command(
+    name = "aftertone-plugin",
+    version,
+    about = "BitChord Addon powered by AfterTone"
+)]
 struct Args {
     /// Host address to bind to (defaults to 127.0.0.1)
     #[arg(long)]
@@ -72,7 +76,9 @@ fn spawn_update_task(
         .await;
 
         match outcome {
-            UpdateOutcome::Updated { to_sha, message, .. } => {
+            UpdateOutcome::Updated {
+                to_sha, message, ..
+            } => {
                 let short = short_sha(&to_sha);
                 let body = if message.is_empty() {
                     format!("Updated to {}. Restarting...", short)

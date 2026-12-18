@@ -118,7 +118,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/manifest.json", get(manifest_handler))
         .route("/search", get(search_handler))
         .route("/stream/:id", get(stream_metadata_handler))
-        .route("/api/stream", get(proxy_stream_handler).head(proxy_stream_handler))
+        .route(
+            "/api/stream",
+            get(proxy_stream_handler).head(proxy_stream_handler),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -279,17 +282,18 @@ async fn search_handler(
 
     for item in saavn_res {
         let track_id = format!("saavn:{}", item.id);
-        let quality_label = if item.supports_320 { "320kbps" } else { "160kbps" };
+        let quality_label = if item.supports_320 {
+            "320kbps"
+        } else {
+            "160kbps"
+        };
         let stream_url = format!("http://{}/api/stream?key={}", host, encode_param(&track_id));
 
         // Pre-decrypt and cache the upstream URL right away so /stream/:id is 0ms.
         if let Some(resolved) =
             StreamResolver::build_saavn_stream(&item.encrypted_media_url, item.supports_320)
         {
-            state
-                .resolver
-                .put_cached(track_id.clone(), resolved)
-                .await;
+            state.resolver.put_cached(track_id.clone(), resolved).await;
         }
 
         tracks.push(serde_json::json!({
@@ -382,9 +386,7 @@ async fn resolve_for_id(
 
     if let Some(ref meta) = track_meta {
         if let Some(ref enc_url) = meta.saavn_encrypted_url {
-            if let Some(resolved) =
-                StreamResolver::build_saavn_stream(enc_url, meta.supports_320)
-            {
+            if let Some(resolved) = StreamResolver::build_saavn_stream(enc_url, meta.supports_320) {
                 state
                     .resolver
                     .put_cached(id.to_string(), resolved.clone())
@@ -551,7 +553,10 @@ pub async fn proxy_upstream_stream(
     let is_head = *method == Method::HEAD;
 
     let mut req = http_client
-        .request(if is_head { Method::HEAD } else { Method::GET }, upstream_url)
+        .request(
+            if is_head { Method::HEAD } else { Method::GET },
+            upstream_url,
+        )
         .header(header::USER_AGENT, BROWSER_UA)
         .header(header::ACCEPT, "audio/*,*/*")
         .header(header::ACCEPT_ENCODING, "identity");
@@ -626,9 +631,7 @@ pub async fn proxy_upstream_stream(
         return (status, res_headers, Body::empty()).into_response();
     }
 
-    let stream = upstream_res
-        .bytes_stream()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
+    let stream = upstream_res.bytes_stream().map_err(std::io::Error::other);
     let body = Body::from_stream(stream);
 
     (status, res_headers, body).into_response()

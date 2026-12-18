@@ -64,18 +64,29 @@ pub fn select_best_ico_image(ico: &[u8]) -> Option<(&[u8], i32, i32)> {
     let mut best: Option<(usize, i32, i32, i32)> = None; // (index, score, w, h)
     for i in 0..count {
         let base = 6 + i * 16;
-        let w = if ico[base] == 0 { 256 } else { ico[base] as i32 };
-        let h = if ico[base + 1] == 0 { 256 } else { ico[base + 1] as i32 };
+        let w = if ico[base] == 0 {
+            256
+        } else {
+            ico[base] as i32
+        };
+        let h = if ico[base + 1] == 0 {
+            256
+        } else {
+            ico[base + 1] as i32
+        };
         let bytes_in_res =
             u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
                 as usize;
-        let image_offset =
-            u32::from_le_bytes([ico[base + 12], ico[base + 13], ico[base + 14], ico[base + 15]])
-                as usize;
+        let image_offset = u32::from_le_bytes([
+            ico[base + 12],
+            ico[base + 13],
+            ico[base + 14],
+            ico[base + 15],
+        ]) as usize;
 
         if image_offset
             .checked_add(bytes_in_res)
-            .map_or(true, |end| end > ico.len())
+            .is_none_or(|end| end > ico.len())
         {
             continue;
         }
@@ -83,7 +94,7 @@ pub fn select_best_ico_image(ico: &[u8]) -> Option<(&[u8], i32, i32)> {
         // Prefer 32x32 for standard system tray DPI, otherwise smallest size >= 32, else largest.
         let diff = (w - 32).abs();
         let penalty = if w < 32 { 1000 + diff } else { diff };
-        if best.map_or(true, |(_, best_pen, _, _)| penalty < best_pen) {
+        if best.is_none_or(|(_, best_pen, _, _)| penalty < best_pen) {
             best = Some((i, penalty, w, h));
         }
     }
@@ -92,9 +103,12 @@ pub fn select_best_ico_image(ico: &[u8]) -> Option<(&[u8], i32, i32)> {
     let base = 6 + idx * 16;
     let bytes_in_res =
         u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]]) as usize;
-    let image_offset =
-        u32::from_le_bytes([ico[base + 12], ico[base + 13], ico[base + 14], ico[base + 15]])
-            as usize;
+    let image_offset = u32::from_le_bytes([
+        ico[base + 12],
+        ico[base + 13],
+        ico[base + 14],
+        ico[base + 15],
+    ]) as usize;
     Some((&ico[image_offset..image_offset + bytes_in_res], w, h))
 }
 
@@ -119,7 +133,9 @@ mod win {
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
         RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
@@ -462,7 +478,7 @@ mod win {
             }
 
             if msg == WM_COMMAND {
-                let cmd_id = (wparam as usize) & 0xFFFF;
+                let cmd_id = wparam & 0xFFFF;
                 match cmd_id {
                     CMD_COPY_URL => {
                         if copy_text_to_clipboard(hwnd, &state.manifest_url) {
@@ -584,12 +600,8 @@ mod win {
                 );
 
                 let mut msg: MSG = zeroed();
-                while windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(
-                    &mut msg,
-                    0,
-                    0,
-                    0,
-                ) > 0
+                while windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, 0, 0, 0)
+                    > 0
                 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);

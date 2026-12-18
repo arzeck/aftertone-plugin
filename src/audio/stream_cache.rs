@@ -393,7 +393,10 @@ pub async fn try_serve_from_buffer(
                     let bytes = buf_reader.read_slice(cursor, target_end).await;
                     if !bytes.is_empty() {
                         cursor += bytes.len();
-                        return Some((Ok::<Bytes, std::io::Error>(bytes), (buf_reader, rx, cursor, end_exclusive)));
+                        return Some((
+                            Ok::<Bytes, std::io::Error>(bytes),
+                            (buf_reader, rx, cursor, end_exclusive),
+                        ));
                     }
                 }
 

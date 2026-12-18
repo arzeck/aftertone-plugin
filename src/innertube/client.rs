@@ -2,7 +2,9 @@
 //! Queries music.youtube.com using WEB_REMIX client context with zero external dependencies.
 
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT_LANGUAGE, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,8 +59,14 @@ impl InnerTubeClient {
         );
         headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(ORIGIN, HeaderValue::from_static("https://music.youtube.com"));
-        headers.insert(REFERER, HeaderValue::from_static("https://music.youtube.com/"));
+        headers.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://music.youtube.com"),
+        );
+        headers.insert(
+            REFERER,
+            HeaderValue::from_static("https://music.youtube.com/"),
+        );
 
         let client = Client::builder()
             .default_headers(headers)
@@ -108,7 +116,11 @@ impl InnerTubeClient {
     fn get_high_res_thumb(thumbnails: Option<&Vec<Value>>, fallback_id: &str) -> String {
         if let Some(thumbs) = thumbnails {
             if let Some(last) = thumbs.last() {
-                if let Some(mut url) = last.get("url").and_then(|u| u.as_str()).map(|s| s.to_string()) {
+                if let Some(mut url) = last
+                    .get("url")
+                    .and_then(|u| u.as_str())
+                    .map(|s| s.to_string())
+                {
                     if url.contains("googleusercontent.com") {
                         url = google_thumb_re().replace(&url, "=w544-h544").to_string();
                     }
@@ -129,7 +141,9 @@ impl InnerTubeClient {
     }
 
     fn parse_track_item(renderer: &Value) -> Option<InnertubeTrack> {
-        let item = renderer.get("musicResponsiveListItemRenderer").unwrap_or(renderer);
+        let item = renderer
+            .get("musicResponsiveListItemRenderer")
+            .unwrap_or(renderer);
         let flex_cols = item.get("flexColumns")?.as_array()?;
         if flex_cols.is_empty() {
             return None;
@@ -199,7 +213,9 @@ impl InnerTubeClient {
 
         if duration_str.is_empty() {
             if let Some(fixed) = item
-                .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+                .pointer(
+                    "/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text",
+                )
                 .and_then(|t| t.as_str())
             {
                 duration_str = fixed.to_string();

@@ -18,7 +18,9 @@ pub fn log_file_path() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {
             let trimmed = appdata.trim();
             if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("aftertone").join("aftertone.log");
+                return PathBuf::from(trimmed)
+                    .join("aftertone")
+                    .join("aftertone.log");
             }
         }
     }

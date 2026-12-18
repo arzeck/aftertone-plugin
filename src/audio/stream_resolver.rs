@@ -28,7 +28,8 @@ fn artist_split_re() -> &'static Regex {
 }
 
 fn rendition_re() -> &'static Regex {
-    RENDITION_RE.get_or_init(|| Regex::new(r"(?i)_(?:48|96|160|320)\.(mp4|aac|mp3)($|[?#])").unwrap())
+    RENDITION_RE
+        .get_or_init(|| Regex::new(r"(?i)_(?:48|96|160|320)\.(mp4|aac|mp3)($|[?#])").unwrap())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
