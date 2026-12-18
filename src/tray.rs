@@ -117,9 +117,39 @@ pub fn format_startup_command(exe_path: &std::path::Path) -> String {
     format!("\"{}\"", exe_path.display())
 }
 
+const TAILSCALE_PREF_FILE: &str = "tailscale.enabled";
+
+fn tailscale_pref_path() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(TAILSCALE_PREF_FILE)))
+}
+
+/// Returns true if the user persisted Tailscale access via the tray menu toggle.
+pub fn is_tailscale_pref_enabled() -> bool {
+    tailscale_pref_path().is_some_and(|p| p.exists())
+}
+
+/// Persists the Tailscale access toggle beside the executable.
+pub fn set_tailscale_pref_enabled(enable: bool) -> bool {
+    let Some(path) = tailscale_pref_path() else {
+        return false;
+    };
+    if enable {
+        std::fs::write(&path, b"1\n").is_ok()
+    } else if path.exists() {
+        std::fs::remove_file(&path).is_ok()
+    } else {
+        true
+    }
+}
+
 #[cfg(windows)]
 mod win {
-    use super::{format_startup_command, select_best_ico_image, TrayController};
+    use super::{
+        format_startup_command, is_tailscale_pref_enabled, select_best_ico_image,
+        set_tailscale_pref_enabled, TrayController,
+    };
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::{copy_nonoverlapping, null, null_mut};
@@ -165,10 +195,12 @@ mod win {
     const WM_TRAY_BALLOON: u32 = WM_USER + 2;
     const WM_TRAY_RESTART: u32 = WM_USER + 3;
 
-    const CMD_COPY_URL: usize = 1001;
+    const CMD_COPY_LOCAL_URL: usize = 1001;
     const CMD_TOGGLE_STARTUP: usize = 1002;
     const CMD_CHECK_UPDATE: usize = 1003;
     const CMD_EXIT: usize = 1004;
+    const CMD_COPY_TS_URL: usize = 1005;
+    const CMD_TOGGLE_TAILSCALE: usize = 1006;
 
     const CF_UNICODETEXT_VAL: u32 = 13;
 
@@ -335,7 +367,11 @@ mod win {
     }
 
     struct TrayState {
-        manifest_url: String,
+        local_manifest_url: String,
+        local_host: String,
+        tailscale_manifest_url: Option<String>,
+        tailscale_host: Option<String>,
+        tailscale_enabled: bool,
         status_label: String,
         icon: HICON,
         taskbar_created_msg: u32,
@@ -392,15 +428,29 @@ mod win {
             }
 
             let status_w = to_wide(&state.status_label);
-            let copy_w = to_wide("Copy BitChord Manifest URL");
+            let copy_local_w = to_wide(&format!("Copy Local URL ({})", state.local_host));
             let update_w = to_wide("Check for Updates");
+            let ts_toggle_w = to_wide("Enable Tailscale Access");
             let startup_w = to_wide("Run on Startup");
             let exit_w = to_wide("Exit");
 
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_w.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, CMD_COPY_URL, copy_w.as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE, update_w.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_COPY_LOCAL_URL, copy_local_w.as_ptr());
+
+            if let Some(ref ts_host) = state.tailscale_host {
+                let copy_ts_w = to_wide(&format!("Copy Tailscale URL ({})", ts_host));
+                AppendMenuW(menu, MF_STRING, CMD_COPY_TS_URL, copy_ts_w.as_ptr());
+            }
+
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+            let ts_flags = if state.tailscale_enabled || is_tailscale_pref_enabled() {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            AppendMenuW(menu, ts_flags, CMD_TOGGLE_TAILSCALE, ts_toggle_w.as_ptr());
 
             let startup_flags = if is_startup_enabled() {
                 MF_STRING | MF_CHECKED
@@ -409,6 +459,7 @@ mod win {
             };
             AppendMenuW(menu, startup_flags, CMD_TOGGLE_STARTUP, startup_w.as_ptr());
 
+            AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE, update_w.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, CMD_EXIT, exit_w.as_ptr());
 
@@ -480,14 +531,42 @@ mod win {
             if msg == WM_COMMAND {
                 let cmd_id = wparam & 0xFFFF;
                 match cmd_id {
-                    CMD_COPY_URL => {
-                        if copy_text_to_clipboard(hwnd, &state.manifest_url) {
+                    CMD_COPY_LOCAL_URL => {
+                        if copy_text_to_clipboard(hwnd, &state.local_manifest_url) {
                             show_balloon(
                                 hwnd,
                                 state,
-                                "Manifest URL Copied",
-                                &format!("Paste in BitChord -> Addons:\n{}", state.manifest_url),
+                                "Local Manifest URL Copied",
+                                &format!(
+                                    "Paste in BitChord -> Addons:\n{}",
+                                    state.local_manifest_url
+                                ),
                             );
+                        }
+                    }
+                    CMD_COPY_TS_URL => {
+                        if let Some(ref ts_url) = state.tailscale_manifest_url {
+                            if copy_text_to_clipboard(hwnd, ts_url) {
+                                show_balloon(
+                                    hwnd,
+                                    state,
+                                    "Tailscale Manifest URL Copied",
+                                    &format!("Paste in BitChord -> Addons:\n{}", ts_url),
+                                );
+                            }
+                        }
+                    }
+                    CMD_TOGGLE_TAILSCALE => {
+                        let currently = is_tailscale_pref_enabled();
+                        let next = !currently;
+                        if set_tailscale_pref_enabled(next) {
+                            let msg = if next {
+                                "Tailscale access enabled. Restarting to listen on Local + Tailscale..."
+                            } else {
+                                "Tailscale access disabled. Restarting in local-only mode..."
+                            };
+                            show_balloon(hwnd, state, "Tailscale Access", msg);
+                            state.controller.request_restart();
                         }
                     }
                     CMD_CHECK_UPDATE => {
@@ -524,20 +603,32 @@ mod win {
     }
 
     pub fn run_tray_loop(
-        advertised_host: &str,
-        is_tailscale: bool,
+        local_host: &str,
+        tailscale_host: Option<&str>,
+        tailscale_enabled: bool,
         commit_short: &str,
         controller: TrayController,
         on_check_update: Arc<dyn Fn() + Send + Sync>,
     ) {
-        let manifest_url = format!("http://{}/manifest.json", advertised_host);
-        let status_label = if is_tailscale {
-            format!(
-                "AfterTone ({}) [Tailscale] — {}",
-                commit_short, advertised_host
-            )
-        } else {
-            format!("AfterTone ({}) — {}", commit_short, advertised_host)
+        let local_manifest_url = format!("http://{}/manifest.json", local_host);
+        let tailscale_manifest_url = tailscale_host.map(|h| format!("http://{}/manifest.json", h));
+        let status_label = match tailscale_host {
+            Some(ts) => format!(
+                "AfterTone ({}) — {} + Tailscale ({})",
+                commit_short, local_host, ts
+            ),
+            None if tailscale_enabled => {
+                format!(
+                    "AfterTone ({}) — {} (Tailscale offline)",
+                    commit_short, local_host
+                )
+            }
+            None => format!("AfterTone ({}) — {}", commit_short, local_host),
+        };
+
+        let startup_body = match tailscale_manifest_url {
+            Some(ref ts_url) => format!("Local: {}\nTailscale: {}", local_manifest_url, ts_url),
+            None => format!("BitChord Addon URL:\n{}", local_manifest_url),
         };
 
         unsafe {
@@ -548,7 +639,11 @@ mod win {
 
             let icon = load_app_icon();
             let state = Box::new(TrayState {
-                manifest_url: manifest_url.clone(),
+                local_manifest_url,
+                local_host: local_host.to_string(),
+                tailscale_manifest_url,
+                tailscale_host: tailscale_host.map(|s| s.to_string()),
+                tailscale_enabled,
                 status_label,
                 icon,
                 taskbar_created_msg: RegisterWindowMessageW(taskbar_msg_name.as_ptr()),
@@ -592,12 +687,7 @@ mod win {
             if hwnd != 0 {
                 controller.hwnd.store(hwnd, Ordering::SeqCst);
                 add_tray_icon(hwnd, &*state_ptr);
-                show_balloon(
-                    hwnd,
-                    &*state_ptr,
-                    "AfterTone Plugin Running",
-                    &format!("BitChord Addon URL:\n{}", manifest_url),
-                );
+                show_balloon(hwnd, &*state_ptr, "AfterTone Plugin Running", &startup_body);
 
                 let mut msg: MSG = zeroed();
                 while windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, 0, 0, 0)
@@ -645,8 +735,9 @@ pub fn set_startup_enabled(_enable: bool) -> bool {
 
 #[cfg(not(windows))]
 pub fn run_tray_loop(
-    _advertised_host: &str,
-    _is_tailscale: bool,
+    _local_host: &str,
+    _tailscale_host: Option<&str>,
+    _tailscale_enabled: bool,
     _commit_short: &str,
     _controller: TrayController,
     _on_check_update: Arc<dyn Fn() + Send + Sync>,

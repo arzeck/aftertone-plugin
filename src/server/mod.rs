@@ -20,7 +20,6 @@ use crate::audio::{
     is_youtube_video_id, try_serve_from_buffer, AudioStreamCache, ResolvedStream, StreamResolver,
 };
 use crate::innertube::InnerTubeClient;
-use crate::network::is_loopback_host;
 
 const TRACK_CACHE_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(5 * 60); // 5 minutes
@@ -132,6 +131,7 @@ async fn healthz_handler(State(state): State<AppState>) -> Json<serde_json::Valu
         "ok": true,
         "host": state.default_host,
         "tailscale": state.tailscale_host.is_some(),
+        "tailscale_host": state.tailscale_host,
         "commit": commit,
     }))
 }
@@ -188,20 +188,12 @@ pub struct ProxyStreamQuery {
 }
 
 fn extract_host<'a>(headers: &'a HeaderMap, state: &'a AppState) -> &'a str {
-    let header_host = headers
+    headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-
-    if let Some(ref ts_host) = state.tailscale_host {
-        return match header_host {
-            Some(h) if !is_loopback_host(h) => h,
-            _ => ts_host.as_str(),
-        };
-    }
-
-    header_host.unwrap_or(&state.default_host)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&state.default_host)
 }
 
 fn encode_param(val: &str) -> String {

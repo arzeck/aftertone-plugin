@@ -414,8 +414,8 @@ fn test_tailscale_status_parsing_and_helpers() {
 }
 
 #[tokio::test]
-async fn test_tailscale_host_rewrites_loopback_stream_url() {
-    let state = AppState::new("100.107.75.84:59876".to_string())
+async fn test_dual_host_preserves_local_and_tailscale_urls() {
+    let state = AppState::new("127.0.0.1:59876".to_string())
         .with_tailscale_host(Some("100.107.75.84:59876".to_string()));
     state
         .resolver
@@ -436,7 +436,7 @@ async fn test_tailscale_host_rewrites_loopback_stream_url() {
 
     let app = build_router(state);
 
-    // Even when called via loopback Host header, returned stream URL uses Tailscale IP.
+    // Loopback requests keep loopback URLs (fast local playback).
     let res = app
         .clone()
         .oneshot(
@@ -453,11 +453,32 @@ async fn test_tailscale_host_rewrites_loopback_stream_url() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         json["url"],
+        "http://127.0.0.1:59876/api/stream?key=saavn%3Ats1"
+    );
+
+    // Tailscale IP requests keep Tailscale IP URLs.
+    let res_ts = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/stream/saavn%3Ats1")
+                .header(header::HOST, "100.107.75.84:59876")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ts.status(), StatusCode::OK);
+    let body_ts = res_ts.into_body().collect().await.unwrap().to_bytes();
+    let json_ts: serde_json::Value = serde_json::from_slice(&body_ts).unwrap();
+    assert_eq!(
+        json_ts["url"],
         "http://100.107.75.84:59876/api/stream?key=saavn%3Ats1"
     );
 
-    // When called via Tailscale MagicDNS Host header, that Tailscale hostname is preserved.
+    // Tailscale MagicDNS Host header is preserved.
     let res2 = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/stream/saavn%3Ats1")
@@ -474,6 +495,24 @@ async fn test_tailscale_host_rewrites_loopback_stream_url() {
         json2["url"],
         "http://mybox.tailnet.ts.net:59876/api/stream?key=saavn%3Ats1"
     );
+
+    // /healthz exposes both local host and tailscale_host when dual-listening.
+    let hz = app
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hz.status(), StatusCode::OK);
+    let hz_body = hz.into_body().collect().await.unwrap().to_bytes();
+    let hz_json: serde_json::Value = serde_json::from_slice(&hz_body).unwrap();
+    assert_eq!(hz_json["ok"], true);
+    assert_eq!(hz_json["host"], "127.0.0.1:59876");
+    assert_eq!(hz_json["tailscale"], true);
+    assert_eq!(hz_json["tailscale_host"], "100.107.75.84:59876");
 }
 
 #[test]

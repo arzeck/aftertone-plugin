@@ -10,7 +10,9 @@ use tokio::sync::Notify;
 use aftertone_plugin::logging;
 use aftertone_plugin::network::detect_tailscale_ip;
 use aftertone_plugin::server::{build_router, AppState};
-use aftertone_plugin::tray::{acquire_single_instance, run_tray_loop, TrayController};
+use aftertone_plugin::tray::{
+    acquire_single_instance, is_tailscale_pref_enabled, run_tray_loop, TrayController,
+};
 use aftertone_plugin::updater::{
     check_and_apply_update, cleanup_old_binaries, current_commit, short_sha, spawn_relaunch,
     UpdateConfig, UpdateOutcome,
@@ -181,7 +183,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         || std::env::var("AFTERTONE_PLUGIN_TAILSCALE")
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+            .unwrap_or(false)
+        || is_tailscale_pref_enabled();
 
     let detected_tailscale = if tailscale_opt_in || explicit_host.as_deref() == Some("0.0.0.0") {
         detect_tailscale_ip()
@@ -189,61 +192,99 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None
     };
 
-    let bind_host = match explicit_host {
-        Some(ref h) => h.clone(),
-        None if tailscale_opt_in => match detected_tailscale {
-            Some(ref ts_ip) => ts_ip.clone(),
-            None => "127.0.0.1".to_string(),
-        },
-        None => "127.0.0.1".to_string(),
-    };
+    let primary_bind_host = explicit_host
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
-    let (advertised_host, is_tailscale) = rt.block_on(async {
-        let bind_addr = format!("{}:{}", bind_host, args.port);
-        let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
-            let msg = format!("Failed to bind {}: {}", bind_addr, e);
+    let (local_host, tailscale_host) = rt.block_on(async {
+        let primary_addr = format!("{}:{}", primary_bind_host, args.port);
+        let primary_listener = TcpListener::bind(&primary_addr).await.map_err(|e| {
+            let msg = format!("Failed to bind {}: {}", primary_addr, e);
             logging::log_line("ERROR", &msg);
             msg
         })?;
-        let actual_port = listener.local_addr()?.port();
+        let actual_port = primary_listener.local_addr()?.port();
 
-        let (advertised_host, tailscale_host) = match (explicit_host, detected_tailscale) {
-            (Some(h), Some(ts_ip)) if h == "0.0.0.0" || h == ts_ip => {
-                let ts = format!("{}:{}", ts_ip, actual_port);
-                (ts.clone(), Some(ts))
-            }
-            (Some(h), _) => (format!("{}:{}", h, actual_port), None),
-            (None, Some(ts_ip)) if tailscale_opt_in => {
-                let ts = format!("{}:{}", ts_ip, actual_port);
-                (ts.clone(), Some(ts))
-            }
-            (None, _) => (format!("127.0.0.1:{}", actual_port), None),
+        let local_host = match explicit_host {
+            Some(ref h) if h != "0.0.0.0" => format!("{}:{}", h, actual_port),
+            _ => format!("127.0.0.1:{}", actual_port),
         };
 
-        let is_ts = tailscale_host.is_some();
-        logging::log_line(
-            "INFO",
-            &format!(
-                "Listening on http://{} (bind={}, tailscale={})",
-                advertised_host, bind_addr, is_ts
+        // When Tailscale is enabled and detected, bind a second listener directly on the Tailscale IPv4
+        // so both localhost and Tailscale work simultaneously (without exposing 0.0.0.0 to LAN).
+        let mut active_ts_host: Option<String> = None;
+        let mut ts_listener: Option<TcpListener> = None;
+
+        match (&explicit_host, &detected_tailscale) {
+            (Some(h), Some(ts_ip)) if h == "0.0.0.0" || h == ts_ip => {
+                active_ts_host = Some(format!("{}:{}", ts_ip, actual_port));
+            }
+            (None, Some(ts_ip)) if tailscale_opt_in => {
+                let ts_addr = format!("{}:{}", ts_ip, actual_port);
+                match TcpListener::bind(&ts_addr).await {
+                    Ok(listener) => {
+                        active_ts_host = Some(ts_addr);
+                        ts_listener = Some(listener);
+                    }
+                    Err(e) => {
+                        logging::log_line(
+                            "WARN",
+                            &format!(
+                                "Failed to bind Tailscale address {}: {} (continuing on {})",
+                                ts_addr, e, primary_addr
+                            ),
+                        );
+                    }
+                }
+            }
+            (None, None) if tailscale_opt_in => {
+                logging::log_line(
+                    "INFO",
+                    "Tailscale access is enabled, but Tailscale is not connected; listening locally only.",
+                );
+            }
+            _ => {}
+        }
+
+        match &active_ts_host {
+            Some(ts_host) => logging::log_line(
+                "INFO",
+                &format!(
+                    "Listening on http://{} and http://{} (tailscale=true)",
+                    local_host, ts_host
+                ),
             ),
-        );
-        let state = AppState::new(advertised_host.clone()).with_tailscale_host(tailscale_host);
+            None => logging::log_line(
+                "INFO",
+                &format!(
+                    "Listening on http://{} (bind={}, tailscale=false)",
+                    local_host, primary_addr
+                ),
+            ),
+        }
+
+        let state = AppState::new(local_host.clone()).with_tailscale_host(active_ts_host.clone());
         let warmup_state = state.clone();
         tokio::spawn(async move {
             warmup_state.warm_up().await;
         });
 
         let app = build_router(state);
+        if let Some(extra_listener) = ts_listener {
+            let ts_app = app.clone();
+            tokio::spawn(async move {
+                let _ = axum::serve(extra_listener, ts_app).await;
+            });
+        }
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(primary_listener, app).await;
         });
 
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((advertised_host, is_ts))
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((local_host, active_ts_host))
     })?;
 
     let update_config = UpdateConfig::from_env(args.no_auto_update);
@@ -254,12 +295,12 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let should_relaunch = if args.no_tray || !cfg!(windows) {
         println!(
             "AfterTone BitChord Addon ({}) listening on http://{}",
-            commit_display, advertised_host
+            commit_display, local_host
         );
-        println!(
-            "Add this URL in BitChord -> Settings -> Addons: http://{}/manifest.json",
-            advertised_host
-        );
+        println!("Local URL:     http://{}/manifest.json", local_host);
+        if let Some(ref ts_host) = tailscale_host {
+            println!("Tailscale URL: http://{}/manifest.json", ts_host);
+        }
 
         let restart_notify = Arc::new(Notify::new());
         if update_config.enabled && !cfg!(debug_assertions) {
@@ -312,8 +353,9 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         });
 
         run_tray_loop(
-            &advertised_host,
-            is_tailscale,
+            &local_host,
+            tailscale_host.as_deref(),
+            tailscale_opt_in,
             &commit_display,
             tray_controller.clone(),
             on_check_update,

@@ -10,12 +10,14 @@ On Windows, `aftertone-plugin.exe` runs silently in the background with **no ter
 - **Fast Search & Instant Playback**: JioSaavn-first `/search` with pre-decrypted stream URLs and 5-minute search caching.
 - **Zero-Stutter HTTP 206 Range Proxy**: Downloads each active track once in the background into an LRU RAM buffer (`AudioStreamCache`), serving `HEAD` and sequential `Range` requests straight from memory.
 - **YouTube Fallback**: Concurrently races JioSaavn 320kbps AAC/M4A against `yt-dlp` YouTube audio (`140`/`251`/`bestaudio`) when needed.
-- **Opt-In Tailscale Routing**: Binds to `127.0.0.1:59876` by default for safety. Pass `--tailscale` (or set `AFTERTONE_PLUGIN_TAILSCALE=1`) to bind directly to your Tailscale IPv4 address (`http://<tailscale-ip>:59876/...`) when connected.
+- **Dual Local + Tailscale Routing**: Binds to `127.0.0.1:59876` by default for safety. Toggle **Enable Tailscale Access** in the tray menu (or pass `--tailscale` / `AFTERTONE_PLUGIN_TAILSCALE=1`) to listen on **both** `127.0.0.1:59876` and your Tailscale IPv4 (`<tailscale-ip>:59876`) simultaneously without exposing `0.0.0.0` to LAN.
 - **Verified Pinned Updates**: Updates are only applied when pinned to an explicit release tag or 40-char commit SHA (`AFTERTONE_PLUGIN_UPDATE_REF`) with a verified **SHA-256** checksum (`AFTERTONE_PLUGIN_UPDATE_SHA256` or a release `.sha256` / `SHA256SUMS` asset). Mutable branch execution is refused.
 - **Windows System Tray App**:
   - Runs completely in the background (no console window in release builds).
   - Tray menu (left-click or right-click icon in Windows hidden app icons):
-    - **Copy BitChord Manifest URL**
+    - **Copy Local URL** (`http://127.0.0.1:59876/manifest.json`)
+    - **Copy Tailscale URL** (`http://<tailscale-ip>:59876/manifest.json`, shown when Tailscale is enabled and connected)
+    - **Enable Tailscale Access** (persisted toggle that restarts with Local + Tailscale dual listening)
     - **Check for Updates**
     - **Run on Startup** (toggles `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AfterTonePlugin`)
     - **Exit**
