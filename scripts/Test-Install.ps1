@@ -126,6 +126,11 @@ try {
     } finally {
         $env:Path = $prevPath
     }
+
+    # 8. Rustup installer URL matches architecture
+    Assert-Equal (Get-RustupInitUrl "AMD64") "https://win.rustup.rs/x86_64" "Get-RustupInitUrl AMD64"
+    Assert-Equal (Get-RustupInitUrl "ARM64") "https://win.rustup.rs/aarch64" "Get-RustupInitUrl ARM64"
+    Assert-Equal (Get-RustupInitUrl "x86") "https://win.rustup.rs/i686" "Get-RustupInitUrl x86"
 } finally {
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue

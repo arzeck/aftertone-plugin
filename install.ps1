@@ -86,12 +86,17 @@ function Update-ProcessPath {
     $userRaw = [System.Environment]::GetEnvironmentVariable("Path", "User")
     $machineParts = if ($machineRaw) { $machineRaw -split ";" } else { @() }
     $userParts = if ($userRaw) { $userRaw -split ";" } else { @() }
-    $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+    $cargoBin = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+        Join-Path $env:CARGO_HOME "bin"
+    } else {
+        Join-Path $env:USERPROFILE ".cargo\bin"
+    }
+    $localYtDlp = Join-Path $env:LOCALAPPDATA "Programs\yt-dlp"
 
     $seen = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
     $merged = New-Object "System.Collections.Generic.List[string]"
 
-    foreach ($entry in @($currentParts + $machineParts + $userParts + @($cargoBin))) {
+    foreach ($entry in @($currentParts + $machineParts + $userParts + @($cargoBin, $localYtDlp))) {
         if ([string]::IsNullOrWhiteSpace($entry)) { continue }
         $trimmed = $entry.Trim()
         if ($seen.Add($trimmed)) {
@@ -99,6 +104,143 @@ function Update-ProcessPath {
         }
     }
     $env:Path = ($merged -join ";")
+}
+
+function Add-UserPathEntry([string]$Directory) {
+    if ([string]::IsNullOrWhiteSpace($Directory)) { return }
+    $target = $Directory.Trim().TrimEnd("\")
+    $userRaw = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    $parts = if ($userRaw) { $userRaw -split ";" } else { @() }
+    $seen = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
+    $updated = New-Object "System.Collections.Generic.List[string]"
+
+    foreach ($entry in $parts) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        $trimmed = $entry.Trim()
+        if ($seen.Add($trimmed.TrimEnd("\"))) {
+            $updated.Add($trimmed)
+        }
+    }
+    if ($seen.Add($target)) {
+        $updated.Add($target)
+        [System.Environment]::SetEnvironmentVariable("Path", ($updated -join ";"), "User")
+    }
+    Update-ProcessPath
+}
+
+function Get-RustupInitUrl([string]$Arch) {
+    switch ($Arch) {
+        "ARM64" { return "https://win.rustup.rs/aarch64" }
+        "x86" { return "https://win.rustup.rs/i686" }
+        default { return "https://win.rustup.rs/x86_64" }
+    }
+}
+
+function Install-RustToolchain([string]$Arch, [string]$DownloadDir) {
+    $winget = Get-Command "winget" -ErrorAction SilentlyContinue
+    if ($winget) {
+        Write-Step "Installing Rust toolchain via winget..." "INFO" "Cyan"
+        $null = Invoke-NativeVisible "winget" @("install", "--id", "Rustlang.Rustup", "-e", "--accept-source-agreements", "--accept-package-agreements")
+        Update-ProcessPath
+    }
+
+    if (-not (Get-Command "cargo" -ErrorAction SilentlyContinue) -or -not (Get-Command "rustc" -ErrorAction SilentlyContinue)) {
+        $rustupUrl = Get-RustupInitUrl -Arch $Arch
+        $targetDir = if ($DownloadDir -and (Test-Path -LiteralPath $DownloadDir)) { $DownloadDir } else { $env:TEMP }
+        $rustupExe = Join-Path $targetDir "rustup-init.exe"
+        Write-Step "Downloading official Rust installer from $rustupUrl..." "INFO" "Cyan"
+        try {
+            if (Save-RemoteFile $rustupUrl $rustupExe) {
+                Write-Step "Running rustup-init.exe (-y --default-toolchain stable --profile minimal)..." "INFO" "Cyan"
+                $proc = Start-Process -FilePath $rustupExe -ArgumentList @("-y", "--default-toolchain", "stable", "--profile", "minimal") -Wait -NoNewWindow -PassThru
+                if ($proc.ExitCode -ne 0) {
+                    Write-Step "rustup-init.exe exited with code $($proc.ExitCode)." "WARN" "Yellow"
+                }
+            } else {
+                Write-Step "Failed to download rustup-init.exe from $rustupUrl." "WARN" "Yellow"
+            }
+        } finally {
+            Remove-Item -LiteralPath $rustupExe -Force -ErrorAction SilentlyContinue
+        }
+        Update-ProcessPath
+    }
+
+    if ((Get-Command "cargo" -ErrorAction SilentlyContinue) -and (Get-Command "rustc" -ErrorAction SilentlyContinue)) {
+        $rustcRes = Invoke-NativeQuiet "rustc" @("--version")
+        if (($rustcRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($rustcRes.Output)) -and (Get-Command "rustup" -ErrorAction SilentlyContinue)) {
+            Write-Step "Configuring default Rust toolchain (rustup default stable)..." "INFO" "Cyan"
+            $null = Invoke-NativeVisible "rustup" @("default", "stable")
+            Update-ProcessPath
+        }
+    }
+
+    return ((Get-Command "cargo" -ErrorAction SilentlyContinue) -and (Get-Command "rustc" -ErrorAction SilentlyContinue))
+}
+
+function Install-MsvcBuildTools([string]$DownloadDir) {
+    $rebootRequired = $false
+    $winget = Get-Command "winget" -ErrorAction SilentlyContinue
+    if ($winget) {
+        Write-Step "Installing MSVC C++ Build Tools via winget (this may take a few minutes)..." "INFO" "Cyan"
+        $wingetArgs = 'install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-source-agreements --accept-package-agreements --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"'
+        $proc = Start-Process -FilePath $winget.Source -ArgumentList $wingetArgs -Wait -NoNewWindow -PassThru
+        if ($proc.ExitCode -eq 3010) {
+            $rebootRequired = $true
+        }
+        Update-ProcessPath
+    }
+
+    if (-not (Test-MsvcBuildTools)) {
+        $vsUrl = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
+        $targetDir = if ($DownloadDir -and (Test-Path -LiteralPath $DownloadDir)) { $DownloadDir } else { $env:TEMP }
+        $vsExe = Join-Path $targetDir "vs_BuildTools.exe"
+        Write-Step "Downloading official Visual Studio Build Tools bootstrapper..." "INFO" "Cyan"
+        try {
+            if (Save-RemoteFile $vsUrl $vsExe) {
+                Write-Step "Installing MSVC C++ Build Tools (this may take a few minutes)..." "INFO" "Cyan"
+                $proc = Start-Process -FilePath $vsExe -ArgumentList @("--quiet", "--wait", "--norestart", "--add", "Microsoft.VisualStudio.Workload.VCTools", "--includeRecommended") -Wait -PassThru
+                if ($proc.ExitCode -eq 3010) {
+                    $rebootRequired = $true
+                } elseif ($proc.ExitCode -ne 0) {
+                    Write-Step "vs_BuildTools.exe exited with code $($proc.ExitCode)." "WARN" "Yellow"
+                }
+            } else {
+                Write-Step "Failed to download Visual Studio Build Tools from $vsUrl." "WARN" "Yellow"
+            }
+        } finally {
+            Remove-Item -LiteralPath $vsExe -Force -ErrorAction SilentlyContinue
+        }
+        Update-ProcessPath
+    }
+
+    return [PSCustomObject]@{
+        Available      = (Test-MsvcBuildTools)
+        RebootRequired = $rebootRequired
+    }
+}
+
+function Install-YtDlp {
+    $winget = Get-Command "winget" -ErrorAction SilentlyContinue
+    if ($winget) {
+        Write-Step "Installing yt-dlp via winget..." "INFO" "Cyan"
+        $null = Invoke-NativeVisible "winget" @("install", "--id", "yt-dlp.yt-dlp", "-e", "--accept-source-agreements", "--accept-package-agreements")
+        Update-ProcessPath
+    }
+
+    if (-not (Get-Command "yt-dlp" -ErrorAction SilentlyContinue)) {
+        $ytDir = Join-Path $env:LOCALAPPDATA "Programs\yt-dlp"
+        $ytExe = Join-Path $ytDir "yt-dlp.exe"
+        $ytUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+        Write-Step "Downloading yt-dlp.exe from GitHub releases..." "INFO" "Cyan"
+        New-Item -ItemType Directory -Force -Path $ytDir | Out-Null
+        if (Save-RemoteFile $ytUrl $ytExe) {
+            Add-UserPathEntry -Directory $ytDir
+        } else {
+            Write-Step "Failed to download yt-dlp.exe from $ytUrl." "WARN" "Yellow"
+        }
+    }
+
+    return ($null -ne (Get-Command "yt-dlp" -ErrorAction SilentlyContinue))
 }
 
 function Invoke-NativeQuiet([string]$FilePath, [string[]]$Arguments) {
@@ -499,41 +641,50 @@ function Invoke-AfterToneInstall {
         $NeedsBuild = (-not $SkipBuild) -or (-not (Test-Path -LiteralPath $builtExe))
 
         if ($NeedsBuild) {
+            # Install MSVC C++ Build Tools first so Rustup sees the linker immediately on fresh machines.
+            if (-not (Test-MsvcBuildTools)) {
+                Write-Step "MSVC C++ Build Tools (link.exe) not found. Installing automatically..." "WARN" "Yellow"
+                $msvcResult = Install-MsvcBuildTools -DownloadDir $TempRoot
+                if (-not $msvcResult.Available) {
+                    if ($msvcResult.RebootRequired) {
+                        Write-Host "Visual Studio Build Tools requested a restart before completing." -ForegroundColor Yellow
+                        Stop-Install "MSVC C++ Build Tools installed, but a reboot is required. Restart Windows and re-run this installer."
+                    }
+                    Write-Host 'Install MSVC Build Tools manually via: winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"' -ForegroundColor Yellow
+                    Stop-Install "MSVC C++ Build Tools (link.exe) could not be installed automatically."
+                }
+            }
+            Write-Step "MSVC Build Tools: available" "PASS" "Green"
+
             if (-not (Get-Command "cargo" -ErrorAction SilentlyContinue) -or -not (Get-Command "rustc" -ErrorAction SilentlyContinue)) {
-                Write-Host "Install Rust via: winget install Rustlang.Rustup" -ForegroundColor Yellow
-                Stop-Install "Rust toolchain (cargo / rustc) is not installed or not on PATH."
+                Write-Step "Rust toolchain (cargo / rustc) not found. Installing automatically..." "WARN" "Yellow"
+                $null = Install-RustToolchain -Arch $arch -DownloadDir $TempRoot
+            }
+            if (-not (Get-Command "cargo" -ErrorAction SilentlyContinue) -or -not (Get-Command "rustc" -ErrorAction SilentlyContinue)) {
+                Write-Host "Install Rust manually via: winget install Rustlang.Rustup (or https://rustup.rs/)" -ForegroundColor Yellow
+                Stop-Install "Rust toolchain (cargo / rustc) could not be installed automatically."
             }
             $rustcRes = Invoke-NativeQuiet "rustc" @("--version")
+            if (($rustcRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($rustcRes.Output)) -and (Get-Command "rustup" -ErrorAction SilentlyContinue)) {
+                Write-Step "No default Rust toolchain configured. Running 'rustup default stable'..." "WARN" "Yellow"
+                $null = Invoke-NativeVisible "rustup" @("default", "stable")
+                $rustcRes = Invoke-NativeQuiet "rustc" @("--version")
+            }
             if ($rustcRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($rustcRes.Output)) {
                 Write-Host "Run: rustup default stable" -ForegroundColor Yellow
                 Stop-Install "rustc --version failed (no default Rust toolchain configured)."
             }
             Write-Step "Rust toolchain: $($rustcRes.Output)" "PASS" "Green"
-
-            if (-not (Test-MsvcBuildTools)) {
-                Write-Host 'Install MSVC Build Tools via: winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"' -ForegroundColor Yellow
-                Stop-Install "MSVC C++ Build Tools (link.exe) not found."
-            }
-            Write-Step "MSVC Build Tools: available" "PASS" "Green"
         } else {
             Write-Step "Using existing binary: $builtExe" "PASS" "Green"
         }
 
-        # Step 5: Check yt-dlp (for YouTube fallback)
+        # Step 5: Check and auto-install yt-dlp (for YouTube fallback)
         $YtDlpCmd = Get-Command "yt-dlp" -ErrorAction SilentlyContinue
         if (-not $YtDlpCmd) {
-            Write-Step "yt-dlp not found on PATH (needed for YouTube fallback)." "WARN" "Yellow"
-            $winget = Get-Command "winget" -ErrorAction SilentlyContinue
-            if ($winget -and [Environment]::UserInteractive) {
-                try {
-                    $reply = Read-Host "Install yt-dlp automatically with winget? [Y/n]"
-                    if ([string]::IsNullOrWhiteSpace($reply) -or $reply -match "^[Yy]") {
-                        $null = Invoke-NativeVisible "winget" @("install", "--id", "yt-dlp.yt-dlp", "-e", "--accept-source-agreements", "--accept-package-agreements")
-                        Update-ProcessPath
-                        $YtDlpCmd = Get-Command "yt-dlp" -ErrorAction SilentlyContinue
-                    }
-                } catch { }
-            }
+            Write-Step "yt-dlp not found on PATH (needed for YouTube fallback). Installing automatically..." "WARN" "Yellow"
+            $null = Install-YtDlp
+            $YtDlpCmd = Get-Command "yt-dlp" -ErrorAction SilentlyContinue
             if (-not $YtDlpCmd) {
                 Write-Step "yt-dlp is still missing. JioSaavn 320kbps will work, but YouTube fallback requires yt-dlp on PATH." "WARN" "Yellow"
             }
