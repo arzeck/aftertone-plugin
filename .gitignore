@@ -26,6 +26,7 @@
 *.swp
 *.swo
 *~
+docs/superpowers/*
 
 # Operating System files
 .DS_Store

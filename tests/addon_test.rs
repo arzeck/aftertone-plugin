@@ -186,7 +186,7 @@ async fn test_stream_metadata_cached_and_not_found() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         json["url"],
-        "http://127.0.0.1:59876/api/stream?key=saavn%3Atest123"
+        "http://127.0.0.1:59876/api/stream?key=saavn%3Atest123&quality=HIGH"
     );
     assert_eq!(json["format"], "m4a");
     assert_eq!(json["codec"], "aac");
@@ -307,6 +307,7 @@ async fn test_proxy_range_and_head_requests() {
         .oneshot(
             Request::builder()
                 .uri("/api/stream?key=mock1")
+                .header(header::ORIGIN, "http://127.0.0.1:59876")
                 .header(header::RANGE, "bytes=10-109")
                 .body(Body::empty())
                 .unwrap(),
@@ -323,7 +324,7 @@ async fn test_proxy_range_and_head_requests() {
         res.headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .unwrap(),
-        "*"
+        "http://127.0.0.1:59876"
     );
     let body = res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body.as_ref(), &payload[10..=109]);
@@ -453,7 +454,7 @@ async fn test_dual_host_preserves_local_and_tailscale_urls() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         json["url"],
-        "http://127.0.0.1:59876/api/stream?key=saavn%3Ats1"
+        "http://127.0.0.1:59876/api/stream?key=saavn%3Ats1&quality=HIGH"
     );
 
     // Tailscale IP requests keep Tailscale IP URLs.
@@ -473,7 +474,7 @@ async fn test_dual_host_preserves_local_and_tailscale_urls() {
     let json_ts: serde_json::Value = serde_json::from_slice(&body_ts).unwrap();
     assert_eq!(
         json_ts["url"],
-        "http://100.107.75.84:59876/api/stream?key=saavn%3Ats1"
+        "http://100.107.75.84:59876/api/stream?key=saavn%3Ats1&quality=HIGH"
     );
 
     // Tailscale MagicDNS Host header is preserved.
@@ -493,7 +494,7 @@ async fn test_dual_host_preserves_local_and_tailscale_urls() {
     let json2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
     assert_eq!(
         json2["url"],
-        "http://mybox.tailnet.ts.net:59876/api/stream?key=saavn%3Ats1"
+        "http://mybox.tailnet.ts.net:59876/api/stream?key=saavn%3Ats1&quality=HIGH"
     );
 
     // /healthz exposes both local host and tailscale_host when dual-listening.
@@ -611,4 +612,656 @@ fn test_updater_sha_and_github_parsers() {
         Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     );
     assert!(parse_checksum_file(sums, "other.exe").is_none());
+}
+
+#[test]
+fn test_plugin_settings_roundtrip_and_migration() {
+    use aftertone_plugin::settings::{
+        load_settings_from_dir, save_settings_to_dir, PluginSettings, UpdateMode,
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("aftertone-settings-test-{}", stamp));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Missing files -> defaults
+    let def = load_settings_from_dir(&dir);
+    assert!(!def.tailscale_enabled);
+    assert_eq!(def.app_update_mode, UpdateMode::NotifyOnly);
+    assert_eq!(def.ytdlp_update_mode, UpdateMode::NotifyOnly);
+
+    // 2. Legacy tailscale.enabled migrates
+    std::fs::write(dir.join("tailscale.enabled"), b"1\n").unwrap();
+    let migrated = load_settings_from_dir(&dir);
+    assert!(migrated.tailscale_enabled);
+    assert_eq!(migrated.app_update_mode, UpdateMode::NotifyOnly);
+    assert_eq!(migrated.ytdlp_update_mode, UpdateMode::NotifyOnly);
+
+    // 3. Roundtrip save/load writes aftertone-plugin.json (never settings.json)
+    let custom = PluginSettings {
+        tailscale_enabled: true,
+        app_update_mode: UpdateMode::AutoUpdate,
+        ytdlp_update_mode: UpdateMode::AutoUpdate,
+    };
+    save_settings_to_dir(&dir, &custom).unwrap();
+    assert!(dir.join("aftertone-plugin.json").exists());
+    assert!(!dir.join("settings.json").exists());
+    assert!(!dir.join("aftertone-plugin.json.tmp").exists());
+    let reloaded = load_settings_from_dir(&dir);
+    assert!(reloaded.tailscale_enabled);
+    assert_eq!(reloaded.app_update_mode, UpdateMode::AutoUpdate);
+    assert_eq!(reloaded.ytdlp_update_mode, UpdateMode::AutoUpdate);
+
+    // 4. Corrupt JSON falls back cleanly to defaults
+    std::fs::write(dir.join("aftertone-plugin.json"), b"{not valid json").unwrap();
+    let corrupt = load_settings_from_dir(&dir);
+    assert!(!corrupt.tailscale_enabled);
+    assert_eq!(corrupt.app_update_mode, UpdateMode::NotifyOnly);
+    assert_eq!(corrupt.ytdlp_update_mode, UpdateMode::NotifyOnly);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_host_validation_and_middleware_rejection() {
+    use aftertone_plugin::network::is_allowed_host_value;
+
+    assert!(is_allowed_host_value("127.0.0.1:59876", None, None));
+    assert!(is_allowed_host_value("localhost:59876", None, None));
+    assert!(is_allowed_host_value("[::1]:59876", None, None));
+    assert!(is_allowed_host_value(
+        "100.107.75.84:59876",
+        Some("100.107.75.84"),
+        None
+    ));
+    assert!(is_allowed_host_value(
+        "mybox.tailnet.ts.net:59876",
+        None,
+        None
+    ));
+    assert!(is_allowed_host_value(
+        "192.168.1.5:59876",
+        None,
+        Some("0.0.0.0")
+    ));
+
+    assert!(!is_allowed_host_value("evil.com:59876", None, None));
+    assert!(!is_allowed_host_value(
+        "127.0.0.1.evil.com:59876",
+        None,
+        None
+    ));
+    assert!(!is_allowed_host_value(
+        "100.64.0.1.evil.com:59876",
+        None,
+        None
+    ));
+    assert!(!is_allowed_host_value("192.168.1.5:59876", None, None));
+    assert!(!is_allowed_host_value("evilts.net:59876", None, None));
+
+    let state = AppState::new("127.0.0.1:59876".to_string());
+    let app = build_router(state);
+
+    let ok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(header::HOST, "127.0.0.1:59876")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+
+    let bad_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(header::HOST, "evil.com:59876")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_cors_origin_policy() {
+    use aftertone_plugin::network::is_allowed_cors_origin;
+
+    for allowed in [
+        "null",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://[::1]:59876",
+        "http://100.107.75.84:59876",
+        "http://mybox.ts.net:59876",
+        "file://",
+        "app://bitchord",
+        "https://tauri.localhost",
+        "http://app.tauri.localhost",
+        "capacitor://localhost",
+        "tauri://localhost",
+        "bitchord://app",
+    ] {
+        assert!(
+            is_allowed_cors_origin(allowed),
+            "expected allowed: {allowed}"
+        );
+    }
+
+    for denied in [
+        "https://evil.example",
+        "http://127.0.0.1.evil.example",
+        "http://192.168.1.10:3000",
+        "https://evilts.net",
+    ] {
+        assert!(!is_allowed_cors_origin(denied), "expected denied: {denied}");
+    }
+
+    let state = AppState::new("127.0.0.1:59876".to_string());
+    let app = build_router(state);
+
+    let ok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/manifest.json")
+                .header(header::ORIGIN, "http://127.0.0.1:3000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(ok_res
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+    let bad_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/manifest.json")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!bad_res
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+}
+
+#[tokio::test]
+async fn test_upstream_url_ssrf_guard_and_redirect_policy() {
+    use aftertone_plugin::server::{
+        is_allowed_upstream_audio_url, validate_redirect_url, youtube_search_placeholder_metadata,
+    };
+
+    for allowed in [
+        "https://aac.saavncdn.com/foo.mp4",
+        "https://rr1---sn.googlevideo.com/videoplayback",
+        "https://www.jiosaavn.com/x",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://i.ytimg.com/vi/x.jpg",
+    ] {
+        assert!(
+            is_allowed_upstream_audio_url(allowed),
+            "expected allowed: {allowed}"
+        );
+    }
+
+    for denied in [
+        "http://aac.saavncdn.com/foo.mp4",
+        "https://127.0.0.1/foo",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/x",
+        "https://100.64.0.1/x",
+        "https://evil.example/a.mp4",
+        "https://saavncdn.com.evil.example/a.mp4",
+        "https://evilsaavncdn.com/a.mp4",
+    ] {
+        assert!(
+            !is_allowed_upstream_audio_url(denied),
+            "expected denied: {denied}"
+        );
+    }
+
+    assert!(!validate_redirect_url(
+        &url::Url::parse("http://127.0.0.1/secret").unwrap()
+    ));
+    assert!(!validate_redirect_url(
+        &url::Url::parse("http://169.254.169.254/latest/meta-data").unwrap()
+    ));
+    assert!(validate_redirect_url(
+        &url::Url::parse("https://aac.saavncdn.com/ok.mp4").unwrap()
+    ));
+
+    let (yt_fmt, yt_qual) = youtube_search_placeholder_metadata();
+    assert_eq!(yt_fmt, "m4a");
+    assert_eq!(yt_qual, "128kbps");
+    assert_ne!(yt_qual, "320kbps");
+
+    let state = AppState::new("127.0.0.1:59876".to_string());
+    let app = build_router(state);
+    let ssrf_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/stream?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ssrf_res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_stream_cache_limits_and_eviction() {
+    use aftertone_plugin::audio::stream_cache::{AudioStreamCache, CacheLimits};
+
+    let def = CacheLimits::default();
+    assert_eq!(def.max_tracks, 3);
+    assert_eq!(def.max_buffer_bytes, 24 * 1024 * 1024);
+    assert_eq!(def.max_total_bytes, 64 * 1024 * 1024);
+
+    let payload = vec![0x42u8; 1200];
+    let payload_for_route = payload.clone();
+    let mock = Router::new().route(
+        "/track.mp4",
+        get(move || {
+            let data = payload_for_route.clone();
+            async move {
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "audio/mp4".to_string()),
+                        (header::CONTENT_LENGTH, data.len().to_string()),
+                    ],
+                    Body::from(data),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+
+    let limits = CacheLimits {
+        max_tracks: 2,
+        max_buffer_bytes: 1500,
+        max_total_bytes: 2048,
+    };
+    let cache = std::sync::Arc::new(AudioStreamCache::with_limits(
+        reqwest::Client::new(),
+        limits,
+    ));
+    let url = format!("http://{addr}/track.mp4");
+
+    let b1 = cache.get_or_start("k1", &url, "audio/mp4").await;
+    let mut rx1 = b1.subscribe();
+    let _ = rx1.wait_for(|s| s.complete || s.failed).await;
+    assert_eq!(cache.cached_count().await, 1);
+    assert_eq!(cache.tracked_order_len().await, 1);
+
+    // Adding k2 (1200 bytes) pushes total bytes to 2400 > 2048 -> k1 must be evicted.
+    let b2 = cache.get_or_start("k2", &url, "audio/mp4").await;
+    let mut rx2 = b2.subscribe();
+    let _ = rx2.wait_for(|s| s.complete || s.failed).await;
+    assert_eq!(cache.cached_count().await, 1);
+    assert_eq!(cache.tracked_order_len().await, 1);
+
+    // Explicit remove clears both entries and order.
+    cache.remove("k2").await;
+    assert_eq!(cache.cached_count().await, 0);
+    assert_eq!(cache.tracked_order_len().await, 0);
+}
+
+#[tokio::test]
+async fn test_audio_quality_parsing_and_saavn_selection() {
+    use aftertone_plugin::audio::stream_resolver::AudioQuality;
+
+    assert_eq!(AudioQuality::parse("HIGH"), AudioQuality::High);
+    assert_eq!(AudioQuality::parse("320kbps"), AudioQuality::High);
+    assert_eq!(AudioQuality::parse("320"), AudioQuality::High);
+    assert_eq!(AudioQuality::parse("medium"), AudioQuality::Medium);
+    assert_eq!(AudioQuality::parse("160"), AudioQuality::Medium);
+    assert_eq!(AudioQuality::parse("160kbps"), AudioQuality::Medium);
+    assert_eq!(AudioQuality::parse("LOW"), AudioQuality::Low);
+    assert_eq!(AudioQuality::parse("96"), AudioQuality::Low);
+    assert_eq!(AudioQuality::parse("96kbps"), AudioQuality::Low);
+    assert_eq!(AudioQuality::parse(""), AudioQuality::High);
+    assert_eq!(AudioQuality::parse("invalid"), AudioQuality::High);
+
+    assert_eq!(AudioQuality::High.target_saavn_kbps(true), 320);
+    assert_eq!(AudioQuality::High.target_saavn_kbps(false), 160);
+    assert_eq!(AudioQuality::Medium.target_saavn_kbps(true), 160);
+    assert_eq!(AudioQuality::Medium.target_saavn_kbps(false), 160);
+    assert_eq!(AudioQuality::Low.target_saavn_kbps(true), 96);
+    assert_eq!(AudioQuality::Low.target_saavn_kbps(false), 96);
+
+    assert_eq!(AudioQuality::High.yt_dlp_format(), "140/251/ba/bestaudio");
+    assert_eq!(AudioQuality::Medium.yt_dlp_format(), "140/251/ba/bestaudio");
+    assert_eq!(
+        AudioQuality::Low.yt_dlp_format(),
+        "249/250/139/140/ba/bestaudio"
+    );
+
+    // /manifest.json exposes HIGH, MEDIUM, LOW
+    let state = AppState::new("127.0.0.1:59876".to_string());
+    let app = build_router(state);
+    let m_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/manifest.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let m_body = m_res.into_body().collect().await.unwrap().to_bytes();
+    let manifest: serde_json::Value = serde_json::from_slice(&m_body).unwrap();
+    let opts = manifest["settings"][0]["options"].as_array().unwrap();
+    let values: Vec<&str> = opts.iter().filter_map(|o| o["value"].as_str()).collect();
+    assert_eq!(values, vec!["HIGH", "MEDIUM", "LOW"]);
+}
+
+#[tokio::test]
+async fn test_stream_metadata_includes_quality_and_isolates_cache() {
+    let state = AppState::new("127.0.0.1:59876".to_string());
+    state
+        .resolver
+        .put_cached(
+            "saavn:q1:LOW".to_string(),
+            aftertone_plugin::audio::ResolvedStream {
+                url: "https://aac.saavncdn.com/q1_96.mp4".to_string(),
+                source: StreamSource::JioSaavn,
+                format: "m4a".to_string(),
+                codec: "aac".to_string(),
+                mime_type: "audio/mp4".to_string(),
+                quality: "96kbps".to_string(),
+                bitrate_bps: 96_000,
+                sample_rate_hz: 44_100,
+            },
+        )
+        .await;
+    state
+        .resolver
+        .put_cached(
+            "saavn:q1:HIGH".to_string(),
+            aftertone_plugin::audio::ResolvedStream {
+                url: "https://aac.saavncdn.com/q1_320.mp4".to_string(),
+                source: StreamSource::JioSaavn,
+                format: "m4a".to_string(),
+                codec: "aac".to_string(),
+                mime_type: "audio/mp4".to_string(),
+                quality: "320kbps".to_string(),
+                bitrate_bps: 320_000,
+                sample_rate_hz: 44_100,
+            },
+        )
+        .await;
+
+    let app = build_router(state);
+
+    let low_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/stream/saavn%3Aq1?quality=LOW")
+                .header(header::HOST, "127.0.0.1:59876")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let low_json: serde_json::Value =
+        serde_json::from_slice(&low_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        low_json["url"],
+        "http://127.0.0.1:59876/api/stream?key=saavn%3Aq1&quality=LOW"
+    );
+    assert_eq!(low_json["quality"], "96kbps");
+
+    let high_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/stream/saavn%3Aq1?quality=HIGH")
+                .header(header::HOST, "127.0.0.1:59876")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let high_json: serde_json::Value =
+        serde_json::from_slice(&high_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        high_json["url"],
+        "http://127.0.0.1:59876/api/stream?key=saavn%3Aq1&quality=HIGH"
+    );
+    assert_eq!(high_json["quality"], "320kbps");
+}
+
+#[test]
+fn test_semver_tag_comparison() {
+    use aftertone_plugin::updater::{is_newer_version, parse_semver_tag};
+
+    assert_eq!(parse_semver_tag("v1.1.0"), Some((1, 1, 0)));
+    assert_eq!(parse_semver_tag("V2.0.1"), Some((2, 0, 1)));
+    assert_eq!(parse_semver_tag("1.2.3-beta"), Some((1, 2, 3)));
+    assert_eq!(parse_semver_tag("main"), None);
+    assert_eq!(parse_semver_tag("v1.2"), None);
+
+    assert!(is_newer_version("1.1.0", "v1.2.0"));
+    assert!(is_newer_version("1.1.0", "v1.1.1"));
+    assert!(is_newer_version("1.1.0", "v2.0.0"));
+    assert!(!is_newer_version("1.1.0", "v1.1.0"));
+    assert!(!is_newer_version("1.1.0", "v1.0.9"));
+    assert!(!is_newer_version("1.1.0", "main"));
+}
+
+#[test]
+fn test_ytdlp_version_staleness() {
+    use aftertone_plugin::updater::{is_ytdlp_stale, parse_ytdlp_version_date};
+
+    assert_eq!(
+        parse_ytdlp_version_date("2026.11.01\r\n"),
+        Some((2026, 11, 1))
+    );
+    assert_eq!(parse_ytdlp_version_date("2026.08.19"), Some((2026, 8, 19)));
+    assert_eq!(parse_ytdlp_version_date("bad-output"), None);
+
+    assert!(is_ytdlp_stale((2026, 11, 1), (2026, 12, 20), 30));
+    assert!(!is_ytdlp_stale((2026, 12, 1), (2026, 12, 20), 30));
+    assert!(!is_ytdlp_stale((2026, 11, 20), (2026, 12, 20), 30));
+    assert!(is_ytdlp_stale((2026, 11, 19), (2026, 12, 20), 30));
+}
+
+#[tokio::test]
+async fn test_app_state_tailscale_host_update_and_activity() {
+    let state = AppState::new("127.0.0.1:59876".to_string());
+    assert_eq!(state.last_activity_secs(), 0);
+    state.touch_activity();
+    assert!(state.last_activity_secs() > 0);
+
+    let app = build_router(state.clone());
+
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let j1: serde_json::Value =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j1["tailscale"], false);
+    assert!(j1["tailscale_host"].is_null());
+
+    state
+        .set_tailscale_host(Some("100.107.75.84:59876".to_string()))
+        .await;
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let j2: serde_json::Value =
+        serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j2["tailscale"], true);
+    assert_eq!(j2["tailscale_host"], "100.107.75.84:59876");
+
+    state.set_tailscale_host(None).await;
+    let r3 = app
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let j3: serde_json::Value =
+        serde_json::from_slice(&r3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j3["tailscale"], false);
+}
+
+#[test]
+fn test_review_fix_ssrf_ipv6_literals_blocked() {
+    use aftertone_plugin::server::{is_allowed_upstream_audio_url, validate_redirect_url};
+
+    for denied in [
+        "https://8.8.8.8/audio.mp4",
+        "https://[::ffff:127.0.0.1]/secret",
+        "https://[::ffff:169.254.169.254]/latest/meta-data",
+        "https://[::ffff:10.0.0.1]/x",
+        "https://[::ffff:100.64.0.1]/x",
+        "https://[fe80::1]/x",
+        "https://[fd00::1]/x",
+    ] {
+        assert!(
+            !is_allowed_upstream_audio_url(denied),
+            "expected IP literal denied: {denied}"
+        );
+        assert!(
+            !validate_redirect_url(&url::Url::parse(denied).unwrap()),
+            "expected redirect IP literal denied: {denied}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_review_fix_cancel_wakes_waiting_reader() {
+    use aftertone_plugin::audio::stream_cache::{try_serve_from_buffer, AudioStreamCache};
+
+    // Mock server that accepts connection and stalls forever without sending headers.
+    let stalled = Router::new().route(
+        "/stall",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            StatusCode::OK
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, stalled).await;
+    });
+
+    let cache = std::sync::Arc::new(AudioStreamCache::new(reqwest::Client::new()));
+    let buf = cache
+        .get_or_start("stall1", &format!("http://{addr}/stall"), "audio/mp4")
+        .await;
+    let buf_for_cancel = std::sync::Arc::clone(&buf);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        buf_for_cancel.cancel();
+    });
+
+    let headers = HeaderMap::new();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        try_serve_from_buffer(&buf, &Method::GET, &headers),
+    )
+    .await
+    .expect("reader must wake up on cancel instead of hanging");
+    assert!(res.is_none());
+}
+
+#[tokio::test]
+async fn test_review_fix_host_syntax_non_utf8_and_options_order() {
+    use aftertone_plugin::network::is_allowed_host_value;
+    use axum::http::HeaderValue;
+
+    for bad in [
+        "[::1].evil.com:59876",
+        "[::1",
+        "127.0.0.1:80@evil.com",
+        "127.0.0.1:80/foo",
+        "127.0.0.1:99999",
+        "127.0.0.1:abc",
+    ] {
+        assert!(
+            !is_allowed_host_value(bad, None, None),
+            "expected malformed Host denied: {bad}"
+        );
+    }
+
+    let state = AppState::new("127.0.0.1:59876".to_string());
+    let app = build_router(state);
+
+    // Non-UTF-8 Host header must be rejected with 403.
+    let bad_utf8 = HeaderValue::from_bytes(b"\xff\xfe").unwrap();
+    let non_utf8_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(header::HOST, bad_utf8)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(non_utf8_res.status(), StatusCode::FORBIDDEN);
+
+    // OPTIONS preflight with allowed Origin but spoofed Host must return 403.
+    let preflight_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/manifest.json")
+                .header(header::HOST, "evil.example:59876")
+                .header(header::ORIGIN, "http://127.0.0.1:3000")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight_res.status(), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn test_review_fix_prerelease_not_newer_than_stable() {
+    use aftertone_plugin::updater::is_newer_version;
+
+    assert!(!is_newer_version("1.1.0", "v1.2.0-beta.1"));
+    assert!(!is_newer_version("1.1.0", "v1.1.0-rc.1"));
+    assert!(is_newer_version("1.1.0", "v1.2.0"));
 }

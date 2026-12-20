@@ -32,6 +32,54 @@ fn rendition_re() -> &'static Regex {
         .get_or_init(|| Regex::new(r"(?i)_(?:48|96|160|320)\.(mp4|aac|mp3)($|[?#])").unwrap())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum AudioQuality {
+    #[default]
+    High,
+    Medium,
+    Low,
+}
+
+impl AudioQuality {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "96" | "96kbps" => Self::Low,
+            "medium" | "med" | "160" | "160kbps" => Self::Medium,
+            _ => Self::High,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+        }
+    }
+
+    pub fn target_saavn_kbps(&self, supports_320: bool) -> u32 {
+        match self {
+            Self::High => {
+                if supports_320 {
+                    320
+                } else {
+                    160
+                }
+            }
+            Self::Medium => 160,
+            Self::Low => 96,
+        }
+    }
+
+    pub fn yt_dlp_format(&self) -> &'static str {
+        match self {
+            Self::High | Self::Medium => "140/251/ba/bestaudio",
+            Self::Low => "249/250/139/140/ba/bestaudio",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamSource {
@@ -95,9 +143,14 @@ impl StreamResolver {
 
     /// Pre-warms DNS and TLS session to JioSaavn so the first search is fast.
     pub async fn warm_up(&self) {
+        self.keep_alive().await;
+    }
+
+    /// Lightweight HEAD ping to keep DNS/TLS connections warm without running a search query.
+    pub async fn keep_alive(&self) {
         let _ = self
             .client
-            .get("https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&api_version=4&ctx=android&q=a&n=1")
+            .head("https://www.jiosaavn.com/")
             .header("User-Agent", USER_AGENT)
             .send()
             .await;
@@ -130,16 +183,24 @@ impl StreamResolver {
         );
     }
 
-    /// Decrypts a JioSaavn encrypted_media_url and upgrades its rendition to 320kbps or 160kbps.
+    /// Decrypts a JioSaavn encrypted_media_url and upgrades/caps its rendition for the requested quality.
     pub fn build_saavn_stream(encrypted_url: &str, supports_320: bool) -> Option<ResolvedStream> {
+        Self::build_saavn_stream_with_quality(encrypted_url, supports_320, AudioQuality::High)
+    }
+
+    pub fn build_saavn_stream_with_quality(
+        encrypted_url: &str,
+        supports_320: bool,
+        quality: AudioQuality,
+    ) -> Option<ResolvedStream> {
         let decrypted = decrypt_saavn_media_url(encrypted_url);
         if decrypted.is_empty() || !decrypted.starts_with("http") {
             return None;
         }
 
-        let target_kbps = if supports_320 { "320" } else { "160" };
+        let kbps = quality.target_saavn_kbps(supports_320);
         let final_url = rendition_re()
-            .replace(&decrypted, format!("_{}.$1$2", target_kbps))
+            .replace(&decrypted, format!("_{}.$1$2", kbps))
             .to_string();
 
         let is_mp3 = final_url.to_lowercase().contains(".mp3");
@@ -155,12 +216,8 @@ impl StreamResolver {
             format: format.to_string(),
             codec: codec.to_string(),
             mime_type: mime_type.to_string(),
-            quality: if supports_320 {
-                "320kbps".to_string()
-            } else {
-                "160kbps".to_string()
-            },
-            bitrate_bps: if supports_320 { 320_000 } else { 160_000 },
+            quality: format!("{}kbps", kbps),
+            bitrate_bps: kbps * 1_000,
             sample_rate_hz: 44_100,
         })
     }
@@ -201,6 +258,13 @@ impl StreamResolver {
 
     /// Resolves YouTube audio stream URL using yt-dlp with player client extraction.
     pub async fn resolve_youtube_stream_url(video_id: &str) -> Option<ResolvedStream> {
+        Self::resolve_youtube_stream_url_with_quality(video_id, AudioQuality::High).await
+    }
+
+    pub async fn resolve_youtube_stream_url_with_quality(
+        video_id: &str,
+        quality: AudioQuality,
+    ) -> Option<ResolvedStream> {
         let clean_id = video_id.trim();
         let yt_url = build_validated_youtube_url(clean_id)?;
 
@@ -211,7 +275,7 @@ impl StreamResolver {
             "--no-warnings",
             "-g",
             "-f",
-            "140/251/ba/bestaudio",
+            quality.yt_dlp_format(),
             "--extractor-args",
             "youtube:player_client=visionos,android_creator,web_creator",
             "--",
@@ -344,9 +408,27 @@ impl StreamResolver {
         artist: &str,
         video_id: Option<&str>,
     ) -> Option<ResolvedStream> {
+        self.resolve_jiosaavn_stream_with_quality(title, artist, video_id, AudioQuality::High)
+            .await
+    }
+
+    pub async fn resolve_jiosaavn_stream_with_quality(
+        &self,
+        title: &str,
+        artist: &str,
+        video_id: Option<&str>,
+        quality: AudioQuality,
+    ) -> Option<ResolvedStream> {
         let cache_key = match video_id {
-            Some(vid) if !vid.trim().is_empty() => format!("saavn:{}", vid.trim()),
-            _ => format!("saavn:{}:::{}", title.trim(), artist.trim()),
+            Some(vid) if !vid.trim().is_empty() => {
+                format!("saavn:{}:{}", vid.trim(), quality.as_str())
+            }
+            _ => format!(
+                "saavn:{}:::{}:{}",
+                title.trim(),
+                artist.trim(),
+                quality.as_str()
+            ),
         };
 
         if let Some(cached) = self.get_cached(&cache_key).await {
@@ -380,9 +462,11 @@ impl StreamResolver {
         for query in candidates {
             let tracks = self.search_saavn(&query, 5).await;
             for track in tracks {
-                if let Some(resolved) =
-                    Self::build_saavn_stream(&track.encrypted_media_url, track.supports_320)
-                {
+                if let Some(resolved) = Self::build_saavn_stream_with_quality(
+                    &track.encrypted_media_url,
+                    track.supports_320,
+                    quality,
+                ) {
                     self.put_cached(cache_key, resolved.clone()).await;
                     return Some(resolved);
                 }
@@ -400,6 +484,24 @@ impl StreamResolver {
         artist: &str,
         video_id: Option<&str>,
     ) -> Option<ResolvedStream> {
+        self.resolve_fastest_stream_with_quality(
+            cache_key,
+            title,
+            artist,
+            video_id,
+            AudioQuality::High,
+        )
+        .await
+    }
+
+    pub async fn resolve_fastest_stream_with_quality(
+        &self,
+        cache_key: &str,
+        title: &str,
+        artist: &str,
+        video_id: Option<&str>,
+        quality: AudioQuality,
+    ) -> Option<ResolvedStream> {
         if let Some(cached) = self.get_cached(cache_key).await {
             return Some(cached);
         }
@@ -416,8 +518,9 @@ impl StreamResolver {
 
         let resolved = match (has_saavn_target, yt_vid) {
             (true, Some(vid)) => {
-                let saavn_fut = self.resolve_jiosaavn_stream(title, artist, Some(&vid));
-                let yt_fut = Self::resolve_youtube_stream_url(&vid);
+                let saavn_fut =
+                    self.resolve_jiosaavn_stream_with_quality(title, artist, Some(&vid), quality);
+                let yt_fut = Self::resolve_youtube_stream_url_with_quality(&vid, quality);
 
                 tokio::pin!(saavn_fut);
                 tokio::pin!(yt_fut);
@@ -439,8 +542,13 @@ impl StreamResolver {
                     }
                 }
             }
-            (true, None) => self.resolve_jiosaavn_stream(title, artist, video_id).await,
-            (false, Some(vid)) => Self::resolve_youtube_stream_url(&vid).await,
+            (true, None) => {
+                self.resolve_jiosaavn_stream_with_quality(title, artist, video_id, quality)
+                    .await
+            }
+            (false, Some(vid)) => {
+                Self::resolve_youtube_stream_url_with_quality(&vid, quality).await
+            }
             (false, None) => None,
         };
 

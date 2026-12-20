@@ -1,25 +1,31 @@
 //! BitChord Addon HTTP Server & Byte-Range Audio Proxy
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::TryStreamExt;
+use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{debug, info, warn};
+use url::Url;
 
+use crate::audio::stream_resolver::AudioQuality;
 use crate::audio::{
     is_youtube_video_id, try_serve_from_buffer, AudioStreamCache, ResolvedStream, StreamResolver,
 };
 use crate::innertube::InnerTubeClient;
+use crate::network::{is_allowed_cors_origin, is_allowed_host_value};
 
 const TRACK_CACHE_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(5 * 60); // 5 minutes
@@ -49,11 +55,81 @@ pub struct AppState {
     pub innertube: Arc<InnerTubeClient>,
     pub resolver: Arc<StreamResolver>,
     pub http_client: Client,
+    pub safe_proxy_client: Client,
     pub stream_cache: Arc<AudioStreamCache>,
     pub track_cache: Arc<RwLock<HashMap<String, CachedTrack>>>,
     search_cache: Arc<RwLock<HashMap<String, CachedSearchEntry>>>,
     pub default_host: String,
-    pub tailscale_host: Option<String>,
+    pub explicit_host: Option<String>,
+    pub tailscale_host: Arc<RwLock<Option<String>>>,
+    pub last_activity: Arc<AtomicU64>,
+}
+
+const ALLOWED_AUDIO_CDN_SUFFIXES: &[&str] = &[
+    "saavncdn.com",
+    "jiosaavn.com",
+    "googlevideo.com",
+    "youtube.com",
+    "ytimg.com",
+];
+
+/// Validates that an arbitrary upstream audio URL uses HTTPS and targets an allowlisted public audio CDN.
+pub fn is_allowed_upstream_audio_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    validate_redirect_url(&parsed)
+}
+
+/// Validates a parsed redirect target URL against the HTTPS + public audio CDN allowlist.
+/// Rejects all raw IP literals (including IPv4-mapped IPv6, link-local, and ULA addresses).
+pub fn validate_redirect_url(parsed: &Url) -> bool {
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) {
+        return false;
+    }
+    let Some(host_str) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_str.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+
+    ALLOWED_AUDIO_CDN_SUFFIXES.iter().any(|suffix| {
+        host == *suffix
+            || host
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// Honest placeholder metadata for YouTube search results (matches `yt-dlp`'s preferred `itag 140` stream).
+pub fn youtube_search_placeholder_metadata() -> (&'static str, &'static str) {
+    ("m4a", "128kbps")
+}
+
+fn build_safe_proxy_client() -> Client {
+    let policy = Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if !validate_redirect_url(attempt.url()) {
+            return attempt.error("redirect target blocked by audio CDN allowlist");
+        }
+        attempt.follow()
+    });
+
+    Client::builder()
+        .timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .redirect(policy)
+        .build()
+        .unwrap_or_default()
 }
 
 impl AppState {
@@ -66,23 +142,54 @@ impl AppState {
             .build()
             .unwrap_or_default();
 
+        let safe_proxy_client = build_safe_proxy_client();
         let stream_cache = Arc::new(AudioStreamCache::new(http_client.clone()));
 
         Self {
             innertube: Arc::new(InnerTubeClient::new()),
             resolver: Arc::new(StreamResolver::new()),
             http_client,
+            safe_proxy_client,
             stream_cache,
             track_cache: Arc::new(RwLock::new(HashMap::new())),
             search_cache: Arc::new(RwLock::new(HashMap::new())),
             default_host,
-            tailscale_host: None,
+            explicit_host: None,
+            tailscale_host: Arc::new(RwLock::new(None)),
+            last_activity: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    pub fn with_tailscale_host(mut self, tailscale_host: Option<String>) -> Self {
-        self.tailscale_host = tailscale_host;
+    pub fn touch_activity(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.last_activity.store(now, Ordering::Relaxed);
+    }
+
+    pub fn last_activity_secs(&self) -> u64 {
+        self.last_activity.load(Ordering::Relaxed)
+    }
+
+    pub fn with_tailscale_host(self, tailscale_host: Option<String>) -> Self {
+        if let Ok(mut guard) = self.tailscale_host.try_write() {
+            *guard = tailscale_host;
+        }
         self
+    }
+
+    pub fn with_explicit_host(mut self, explicit_host: Option<String>) -> Self {
+        self.explicit_host = explicit_host;
+        self
+    }
+
+    pub async fn set_tailscale_host(&self, tailscale_host: Option<String>) {
+        *self.tailscale_host.write().await = tailscale_host;
+    }
+
+    pub async fn get_tailscale_host(&self) -> Option<String> {
+        self.tailscale_host.read().await.clone()
     }
 
     pub async fn warm_up(&self) {
@@ -111,7 +218,41 @@ impl AppState {
     }
 }
 
+async fn host_validation_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(raw_host) = req.headers().get(header::HOST) {
+        let Ok(host_val) = raw_host.to_str() else {
+            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+        };
+        let active_ts = state.get_tailscale_host().await;
+        if !is_allowed_host_value(
+            host_val,
+            active_ts.as_deref(),
+            state.explicit_host.as_deref(),
+        ) {
+            return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+        }
+    }
+    next.run(req).await
+}
+
 pub fn build_router(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _parts| {
+            origin.to_str().map(is_allowed_cors_origin).unwrap_or(false)
+        }))
+        .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
+        .expose_headers([
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::CONTENT_TYPE,
+            header::ACCEPT_RANGES,
+        ]);
+
+    // host_validation_middleware wraps OUTSIDE cors so OPTIONS preflight with a spoofed Host also returns 403.
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/manifest.json", get(manifest_handler))
@@ -121,17 +262,22 @@ pub fn build_router(state: AppState) -> Router {
             "/api/stream",
             get(proxy_stream_handler).head(proxy_stream_handler),
         )
-        .layer(CorsLayer::permissive())
+        .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            host_validation_middleware,
+        ))
         .with_state(state)
 }
 
 async fn healthz_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
     let commit = crate::updater::current_commit();
+    let tailscale_host = state.get_tailscale_host().await;
     Json(serde_json::json!({
         "ok": true,
         "host": state.default_host,
-        "tailscale": state.tailscale_host.is_some(),
-        "tailscale_host": state.tailscale_host,
+        "tailscale": tailscale_host.is_some(),
+        "tailscale_host": tailscale_host,
         "commit": commit,
     }))
 }
@@ -147,7 +293,9 @@ async fn manifest_handler() -> Json<serde_json::Value> {
                 "key": "quality",
                 "default": "HIGH",
                 "options": [
-                    { "value": "HIGH", "label": "320kbps / Best Audio" }
+                    { "value": "HIGH", "label": "320kbps / Best Audio" },
+                    { "value": "MEDIUM", "label": "160kbps / Balanced" },
+                    { "value": "LOW", "label": "96kbps / Data Saver" }
                 ]
             }
         ],
@@ -185,6 +333,7 @@ pub struct ProxyStreamQuery {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub url: Option<String>,
+    pub quality: Option<String>,
 }
 
 fn extract_host<'a>(headers: &'a HeaderMap, state: &'a AppState) -> &'a str {
@@ -205,6 +354,7 @@ async fn search_handler(
     headers: HeaderMap,
     Query(query): Query<SearchQuery>,
 ) -> Json<serde_json::Value> {
+    state.touch_activity();
     let q = query.q.trim();
     let title = query.title.trim();
     let artist = query.artist.trim();
@@ -213,9 +363,11 @@ async fn search_handler(
     }
 
     let host = extract_host(&headers, &state);
+    let quality = AudioQuality::parse(&query.quality);
     let cache_key = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}",
         host,
+        quality.as_str(),
         q.to_lowercase(),
         title.to_lowercase(),
         artist.to_lowercase()
@@ -274,18 +426,25 @@ async fn search_handler(
 
     for item in saavn_res {
         let track_id = format!("saavn:{}", item.id);
-        let quality_label = if item.supports_320 {
-            "320kbps"
-        } else {
-            "160kbps"
-        };
-        let stream_url = format!("http://{}/api/stream?key={}", host, encode_param(&track_id));
+        let kbps = quality.target_saavn_kbps(item.supports_320);
+        let quality_label = format!("{}kbps", kbps);
+        let stream_url = format!(
+            "http://{}/api/stream?key={}&quality={}",
+            host,
+            encode_param(&track_id),
+            quality.as_str()
+        );
 
         // Pre-decrypt and cache the upstream URL right away so /stream/:id is 0ms.
-        if let Some(resolved) =
-            StreamResolver::build_saavn_stream(&item.encrypted_media_url, item.supports_320)
-        {
-            state.resolver.put_cached(track_id.clone(), resolved).await;
+        if let Some(resolved) = StreamResolver::build_saavn_stream_with_quality(
+            &item.encrypted_media_url,
+            item.supports_320,
+            quality,
+        ) {
+            state
+                .resolver
+                .put_cached(format!("{}:{}", track_id, quality.as_str()), resolved)
+                .await;
         }
 
         tracks.push(serde_json::json!({
@@ -315,9 +474,15 @@ async fn search_handler(
     }
 
     if let Some(yt_tracks) = yt_res {
+        let (yt_format, yt_quality) = youtube_search_placeholder_metadata();
         for item in yt_tracks.into_iter().take(15) {
             let track_id = item.id.clone();
-            let stream_url = format!("http://{}/api/stream?key={}", host, encode_param(&track_id));
+            let stream_url = format!(
+                "http://{}/api/stream?key={}&quality={}",
+                host,
+                encode_param(&track_id),
+                quality.as_str()
+            );
 
             tracks.push(serde_json::json!({
                 "id": track_id,
@@ -326,8 +491,8 @@ async fn search_handler(
                 "album": item.album.unwrap_or_default(),
                 "duration": item.duration as f64,
                 "artworkURL": item.thumbnail,
-                "format": "m4a",
-                "audioQuality": "320kbps",
+                "format": yt_format,
+                "audioQuality": yt_quality,
                 "streamURL": stream_url,
             }));
 
@@ -369,7 +534,13 @@ async fn resolve_for_id(
     id: &str,
     fallback_title: &str,
     fallback_artist: &str,
+    quality: AudioQuality,
 ) -> Option<ResolvedStream> {
+    let quality_cache_key = format!("{}:{}", id, quality.as_str());
+    if let Some(cached) = state.resolver.get_cached(&quality_cache_key).await {
+        return Some(cached);
+    }
+    // Backwards compatibility for pre-populated un-qualified cache entries (e.g. unit tests)
     if let Some(cached) = state.resolver.get_cached(id).await {
         return Some(cached);
     }
@@ -378,10 +549,12 @@ async fn resolve_for_id(
 
     if let Some(ref meta) = track_meta {
         if let Some(ref enc_url) = meta.saavn_encrypted_url {
-            if let Some(resolved) = StreamResolver::build_saavn_stream(enc_url, meta.supports_320) {
+            if let Some(resolved) =
+                StreamResolver::build_saavn_stream_with_quality(enc_url, meta.supports_320, quality)
+            {
                 state
                     .resolver
-                    .put_cached(id.to_string(), resolved.clone())
+                    .put_cached(quality_cache_key, resolved.clone())
                     .await;
                 return Some(resolved);
             }
@@ -413,7 +586,7 @@ async fn resolve_for_id(
 
     state
         .resolver
-        .resolve_fastest_stream(id, title, artist, video_id)
+        .resolve_fastest_stream_with_quality(&quality_cache_key, title, artist, video_id, quality)
         .await
 }
 
@@ -423,9 +596,11 @@ async fn stream_metadata_handler(
     Path(id): Path<String>,
     Query(query): Query<StreamMetaQuery>,
 ) -> Response {
+    state.touch_activity();
     let host = extract_host(&headers, &state);
+    let quality = AudioQuality::parse(&query.quality);
 
-    match resolve_for_id(&state, &id, &query.title, &query.artist).await {
+    match resolve_for_id(&state, &id, &query.title, &query.artist, quality).await {
         Some(resolved) => {
             info!(
                 id = %id,
@@ -436,12 +611,18 @@ async fn stream_metadata_handler(
             );
 
             // Start downloading audio into RAM immediately so BitChord's upcoming HEAD / Range requests hit RAM!
+            let buffer_key = format!("{}:{}", id, quality.as_str());
             let _ = state
                 .stream_cache
-                .get_or_start(&id, &resolved.url, &resolved.mime_type)
+                .get_or_start(&buffer_key, &resolved.url, &resolved.mime_type)
                 .await;
 
-            let proxy_url = format!("http://{}/api/stream?key={}", host, encode_param(&id));
+            let proxy_url = format!(
+                "http://{}/api/stream?key={}&quality={}",
+                host,
+                encode_param(&id),
+                quality.as_str()
+            );
             let body = serde_json::json!({
                 "url": proxy_url,
                 "format": resolved.format,
@@ -472,11 +653,23 @@ async fn proxy_stream_handler(
     headers: HeaderMap,
     Query(query): Query<ProxyStreamQuery>,
 ) -> Response {
+    state.touch_activity();
     if let Some(ref direct_url) = query.url {
-        if direct_url.starts_with("http://") || direct_url.starts_with("https://") {
-            return proxy_upstream_stream(&state.http_client, direct_url, &method, &headers, None)
-                .await;
+        if !is_allowed_upstream_audio_url(direct_url) {
+            return (
+                StatusCode::FORBIDDEN,
+                "Upstream URL blocked by audio CDN allowlist",
+            )
+                .into_response();
         }
+        return proxy_upstream_stream(
+            &state.safe_proxy_client,
+            direct_url,
+            &method,
+            &headers,
+            None,
+        )
+        .await;
     }
 
     let lookup_id = query
@@ -486,13 +679,16 @@ async fn proxy_stream_handler(
         .unwrap_or("")
         .trim();
 
+    let quality = AudioQuality::parse(query.quality.as_deref().unwrap_or(""));
+
     if !lookup_id.is_empty() {
         let title = query.title.as_deref().unwrap_or("");
         let artist = query.artist.as_deref().unwrap_or("");
-        if let Some(resolved) = resolve_for_id(&state, lookup_id, title, artist).await {
+        if let Some(resolved) = resolve_for_id(&state, lookup_id, title, artist, quality).await {
+            let buffer_key = format!("{}:{}", lookup_id, quality.as_str());
             let buf = state
                 .stream_cache
-                .get_or_start(lookup_id, &resolved.url, &resolved.mime_type)
+                .get_or_start(&buffer_key, &resolved.url, &resolved.mime_type)
                 .await;
             if let Some(buffered_res) = try_serve_from_buffer(&buf, &method, &headers).await {
                 return buffered_res;
@@ -508,10 +704,15 @@ async fn proxy_stream_handler(
         }
     } else if let Some(title) = query.title.as_deref().filter(|t| !t.trim().is_empty()) {
         let artist = query.artist.as_deref().unwrap_or("");
-        let cache_key = format!("ad_hoc:{}:::{}", title.trim(), artist.trim());
+        let cache_key = format!(
+            "ad_hoc:{}:::{}:{}",
+            title.trim(),
+            artist.trim(),
+            quality.as_str()
+        );
         if let Some(resolved) = state
             .resolver
-            .resolve_fastest_stream(&cache_key, title, artist, None)
+            .resolve_fastest_stream_with_quality(&cache_key, title, artist, None, quality)
             .await
         {
             let buf = state
@@ -589,14 +790,6 @@ pub async fn proxy_upstream_stream(
     let mut res_headers = HeaderMap::new();
 
     res_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    res_headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    res_headers.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Content-Length, Content-Range, Content-Type, Accept-Ranges"),
-    );
     res_headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),

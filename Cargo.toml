@@ -1,6 +1,6 @@
 [package]
 name = "aftertone-plugin"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "BitChord-compatible music addon server powered by AfterTone's JioSaavn 320kbps + YouTube stream resolution and HTTP 206 Range proxy"
 

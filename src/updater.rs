@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 use crate::logging;
+use crate::settings::{exe_dir, UpdateMode};
 
 pub const DEFAULT_REPO: &str = "arzeck/aftertone-plugin";
 pub const BUILD_COMMIT: &str = env!("AFTERTONE_BUILD_COMMIT");
@@ -42,12 +43,25 @@ pub enum UpdateOutcome {
         to_sha: String,
         message: String,
     },
+    UpdateAvailableNotified {
+        version: String,
+    },
     Skipped {
         reason: String,
     },
     Failed {
         error: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YtDlpUpdateOutcome {
+    UpToDate { version: String },
+    OutdatedNotified { version: String },
+    Updated { output: String },
+    ExternallyManaged { message: String },
+    NotInstalled,
+    Failed { error: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +85,8 @@ struct GithubCompareResponse {
 struct GithubReleaseResponse {
     tag_name: Option<String>,
     target_commitish: Option<String>,
+    prerelease: Option<bool>,
+    draft: Option<bool>,
     assets: Option<Vec<GithubReleaseAsset>>,
 }
 
@@ -86,10 +102,15 @@ pub struct UpdateConfig {
     pub pinned_ref: Option<String>,
     pub expected_sha256: Option<String>,
     pub enabled: bool,
+    pub mode: UpdateMode,
 }
 
 impl UpdateConfig {
     pub fn from_env(disabled_by_flag: bool) -> Self {
+        Self::from_env_with_mode(disabled_by_flag, UpdateMode::NotifyOnly)
+    }
+
+    pub fn from_env_with_mode(disabled_by_flag: bool, mode: UpdateMode) -> Self {
         let repo = std::env::var("AFTERTONE_PLUGIN_REPO")
             .ok()
             .map(|s| s.trim().to_string())
@@ -116,8 +137,94 @@ impl UpdateConfig {
             pinned_ref,
             expected_sha256,
             enabled: !disabled_by_flag && !env_disabled,
+            mode,
         }
     }
+}
+
+/// Parses a `vX.Y.Z` or `X.Y.Z` (with optional `-prerelease`) tag into `(major, minor, patch)`.
+pub fn parse_semver_tag(tag: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = tag.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = stripped.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Returns true only when `candidate_tag` is a stable release strictly newer than `current`.
+pub fn is_newer_version(current: &str, candidate_tag: &str) -> bool {
+    let cand_trimmed = candidate_tag.trim();
+    let cand_stripped = cand_trimmed
+        .strip_prefix('v')
+        .or_else(|| cand_trimmed.strip_prefix('V'))
+        .unwrap_or(cand_trimmed);
+    if cand_stripped.contains('-') {
+        return false;
+    }
+    match (parse_semver_tag(current), parse_semver_tag(candidate_tag)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+/// Parses `yt-dlp --version` output (`YYYY.MM.DD`) into `(year, month, day)`.
+pub fn parse_ytdlp_version_date(raw: &str) -> Option<(i32, u32, u32)> {
+    let line = raw.lines().next()?.trim();
+    let mut parts = line.split('.');
+    let y = parts.next()?.parse::<i32>().ok()?;
+    let m = parts.next()?.parse::<u32>().ok()?;
+    let d = parts.next()?.parse::<u32>().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(2000..=2200).contains(&y) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+/// Howard Hinnant's `days_from_civil` formula (zero dependencies).
+pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Converts a Unix timestamp (seconds) into UTC `(year, month, day)`.
+pub fn civil_from_unix_secs(secs: u64) -> (i32, u32, u32) {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
+
+/// Returns true when `version_date` is strictly older than `today_utc` by more than `max_age_days`.
+pub fn is_ytdlp_stale(
+    version_date: (i32, u32, u32),
+    today_utc: (i32, u32, u32),
+    max_age_days: i64,
+) -> bool {
+    let age = days_from_civil(today_utc.0, today_utc.1, today_utc.2)
+        - days_from_civil(version_date.0, version_date.1, version_date.2);
+    age > max_age_days
 }
 
 /// Validates a Git commit SHA (7..=40 ASCII hex characters).
@@ -581,16 +688,11 @@ async fn apply_pinned_commit_zip(
     replace_current_exe(&new_bytes, pinned_sha)
 }
 
-async fn apply_pinned_release(
+async fn fetch_latest_release(
     client: &Client,
     repo: &str,
-    tag: &str,
-    expected_sha256_override: Option<&str>,
-) -> Result<String, String> {
-    let url = format!(
-        "https://api.github.com/repos/{}/releases/tags/{}",
-        repo, tag
-    );
+) -> Result<GithubReleaseResponse, String> {
+    let url = format!("https://api.github.com/repos/{}/releases/latest", repo);
     let res = client
         .get(&url)
         .header(
@@ -600,19 +702,24 @@ async fn apply_pinned_release(
         .header(ACCEPT, "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| format!("Failed querying release '{}': {}", tag, e))?;
+        .map_err(|e| format!("Failed checking latest release: {}", e))?;
     if !res.status().is_success() {
         return Err(format!(
-            "Release '{}' lookup returned HTTP {}",
-            tag,
+            "Latest release lookup returned HTTP {}",
             res.status()
         ));
     }
-
-    let release: GithubReleaseResponse = res
-        .json()
+    res.json()
         .await
-        .map_err(|e| format!("Invalid release metadata JSON: {}", e))?;
+        .map_err(|e| format!("Invalid latest release JSON: {}", e))
+}
+
+async fn apply_release_metadata(
+    client: &Client,
+    release: GithubReleaseResponse,
+    tag_label: &str,
+    expected_sha256_override: Option<&str>,
+) -> Result<String, String> {
     let assets = release.assets.unwrap_or_default();
     let exe_name = if cfg!(windows) {
         "aftertone-plugin.exe"
@@ -623,7 +730,7 @@ async fn apply_pinned_release(
     let bin_asset = assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(exe_name))
-        .ok_or_else(|| format!("Release '{}' is missing {} asset", tag, exe_name))?;
+        .ok_or_else(|| format!("Release '{}' is missing {} asset", tag_label, exe_name))?;
 
     let checksum_hex = match expected_sha256_override {
         Some(h) if is_valid_sha256(h) => h.to_ascii_lowercase(),
@@ -637,7 +744,7 @@ async fn apply_pinned_release(
                 .ok_or_else(|| {
                     format!(
                         "Release '{}' is missing a SHA-256 checksum asset ({}.sha256 or SHA256SUMS)",
-                        tag, exe_name
+                        tag_label, exe_name
                     )
                 })?;
 
@@ -680,23 +787,60 @@ async fn apply_pinned_release(
     if !verify_sha256(&bin_bytes, &checksum_hex) {
         return Err(format!(
             "SHA-256 verification failed for release '{}' ({})",
-            tag, exe_name
+            tag_label, exe_name
         ));
     }
 
     let recorded = release
         .target_commitish
         .filter(|s| is_valid_sha(s))
-        .unwrap_or_else(|| release.tag_name.unwrap_or_else(|| tag.to_string()));
+        .unwrap_or_else(|| release.tag_name.unwrap_or_else(|| tag_label.to_string()));
     replace_current_exe(&bin_bytes, &recorded)?;
     Ok(recorded)
 }
 
-/// Checks and applies ONLY a pinned, SHA-256-verified commit archive or release binary.
-/// Refuses to execute code from a mutable branch.
+async fn apply_pinned_release(
+    client: &Client,
+    repo: &str,
+    tag: &str,
+    expected_sha256_override: Option<&str>,
+) -> Result<String, String> {
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/tags/{}",
+        repo, tag
+    );
+    let res = client
+        .get(&url)
+        .header(
+            USER_AGENT,
+            format!("aftertone-plugin/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .header(ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Failed querying release '{}': {}", tag, e))?;
+    if !res.status().is_success() {
+        return Err(format!(
+            "Release '{}' lookup returned HTTP {}",
+            tag,
+            res.status()
+        ));
+    }
+
+    let release: GithubReleaseResponse = res
+        .json()
+        .await
+        .map_err(|e| format!("Invalid release metadata JSON: {}", e))?;
+    apply_release_metadata(client, release, tag, expected_sha256_override).await
+}
+
+/// Checks GitHub Releases (latest by default, or pinned `AFTERTONE_PLUGIN_UPDATE_REF`).
+/// Always requires SHA-256 verification before replacing the running binary.
+/// Never executes code from a mutable branch.
 pub async fn check_and_apply_update<F>(
     config: &UpdateConfig,
     in_flight: &Arc<AtomicBool>,
+    apply_if_available: bool,
     notify: F,
 ) -> UpdateOutcome
 where
@@ -707,12 +851,6 @@ where
             reason: "Auto-update disabled".to_string(),
         };
     }
-
-    let Some(ref pinned_ref) = config.pinned_ref else {
-        let reason = "Auto-update skipped: set AFTERTONE_PLUGIN_UPDATE_REF to a pinned release tag or 40-char commit SHA (with SHA-256 checksum).".to_string();
-        logging::log_line("INFO", &reason);
-        return UpdateOutcome::Skipped { reason };
-    };
 
     if in_flight
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -734,6 +872,70 @@ where
     let local_sha = current_commit();
     let client = github_client();
 
+    let Some(ref pinned_ref) = config.pinned_ref else {
+        // Default: check GitHub /releases/latest strictly by semver + SHA-256 asset.
+        let release = match fetch_latest_release(&client, &config.repo).await {
+            Ok(r) => r,
+            Err(error) => {
+                logging::log_line("WARN", &error);
+                return UpdateOutcome::Failed { error };
+            }
+        };
+        let tag = release.tag_name.clone().unwrap_or_default();
+        if release.draft == Some(true)
+            || release.prerelease == Some(true)
+            || !is_newer_version(env!("CARGO_PKG_VERSION"), &tag)
+        {
+            return UpdateOutcome::UpToDate {
+                sha: if is_valid_sha(&local_sha) {
+                    local_sha
+                } else {
+                    format!("v{}", env!("CARGO_PKG_VERSION"))
+                },
+            };
+        }
+
+        if !apply_if_available {
+            let msg = format!(
+                "Release {} is available (current v{}). Click 'Check for Updates Now' in tray to install.",
+                tag,
+                env!("CARGO_PKG_VERSION")
+            );
+            logging::log_line("INFO", &msg);
+            notify("Update Available", &msg);
+            return UpdateOutcome::UpdateAvailableNotified { version: tag };
+        }
+
+        notify(
+            "Verified Update",
+            &format!("Downloading release {}...", tag),
+        );
+        return match apply_release_metadata(
+            &client,
+            release,
+            &tag,
+            config.expected_sha256.as_deref(),
+        )
+        .await
+        {
+            Ok(recorded) => {
+                logging::log_line(
+                    "INFO",
+                    &format!("Updated to verified release {} ({})", tag, recorded),
+                );
+                UpdateOutcome::Updated {
+                    from_sha: local_sha,
+                    to_sha: recorded,
+                    message: format!("SHA-256 verified release {}", tag),
+                }
+            }
+            Err(error) => {
+                logging::log_line("ERROR", &error);
+                UpdateOutcome::Failed { error }
+            }
+        };
+    };
+
     if is_full_commit_sha(pinned_ref) {
         if is_valid_sha(&local_sha) && local_sha.eq_ignore_ascii_case(pinned_ref) {
             return UpdateOutcome::UpToDate { sha: local_sha };
@@ -744,6 +946,17 @@ where
             logging::log_line("WARN", &reason);
             return UpdateOutcome::Skipped { reason };
         };
+
+        if !apply_if_available {
+            let msg = format!(
+                "Pinned commit {} is available. Click 'Check for Updates Now' in tray to install.",
+                short_sha(pinned_ref)
+            );
+            notify("Update Available", &msg);
+            return UpdateOutcome::UpdateAvailableNotified {
+                version: pinned_ref.clone(),
+            };
+        }
 
         notify(
             "Verified Update",
@@ -762,6 +975,19 @@ where
                 logging::log_line("ERROR", &error);
                 UpdateOutcome::Failed { error }
             }
+        };
+    }
+
+    if !apply_if_available {
+        notify(
+            "Update Available",
+            &format!(
+                "Pinned release {} configured. Click 'Check for Updates Now' in tray.",
+                pinned_ref
+            ),
+        );
+        return UpdateOutcome::UpdateAvailableNotified {
+            version: pinned_ref.clone(),
         };
     }
 
@@ -793,6 +1019,139 @@ where
             logging::log_line("ERROR", &error);
             UpdateOutcome::Failed { error }
         }
+    }
+}
+
+const YTDLP_MAX_AGE_DAYS: i64 = 30;
+const YTDLP_AUTO_CHECK_COOLDOWN_SECS: u64 = 24 * 60 * 60;
+const YTDLP_STAMP_FILE: &str = "ytdlp-check.stamp";
+
+fn should_run_ytdlp_auto_attempt(now_secs: u64) -> bool {
+    let Some(dir) = exe_dir() else {
+        return true;
+    };
+    let stamp_path = dir.join(YTDLP_STAMP_FILE);
+    let last = std::fs::read_to_string(stamp_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    now_secs.saturating_sub(last) >= YTDLP_AUTO_CHECK_COOLDOWN_SECS
+}
+
+fn record_ytdlp_auto_attempt(now_secs: u64) {
+    if let Some(dir) = exe_dir() {
+        let _ = std::fs::write(dir.join(YTDLP_STAMP_FILE), format!("{}\n", now_secs));
+    }
+}
+
+/// Checks `yt-dlp --version` against a 30-day staleness threshold and either notifies or runs `yt-dlp -U`.
+/// Never silently invokes `winget upgrade`; externally managed installs report a manual command hint.
+pub async fn check_or_update_ytdlp<F>(
+    mode: UpdateMode,
+    apply_now: bool,
+    notify: F,
+) -> YtDlpUpdateOutcome
+where
+    F: Fn(&str, &str) + Send + Sync,
+{
+    let mut ver_cmd = Command::new("yt-dlp");
+    ver_cmd.arg("--version");
+    configure_no_window(&mut ver_cmd);
+
+    let ver_out = match ver_cmd.output().await {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return YtDlpUpdateOutcome::NotInstalled,
+    };
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let today_utc = civil_from_unix_secs(now_secs);
+    let stale = parse_ytdlp_version_date(&ver_out)
+        .map(|d| is_ytdlp_stale(d, today_utc, YTDLP_MAX_AGE_DAYS))
+        .unwrap_or(false);
+
+    if !apply_now && !stale {
+        return YtDlpUpdateOutcome::UpToDate { version: ver_out };
+    }
+
+    let should_apply = apply_now || mode == UpdateMode::AutoUpdate;
+    if !should_apply {
+        let msg = format!(
+            "yt-dlp is outdated ({}). Click 'Update yt-dlp Now' in the tray menu.",
+            ver_out
+        );
+        logging::log_line("INFO", &msg);
+        notify("yt-dlp Update Available", &msg);
+        return YtDlpUpdateOutcome::OutdatedNotified { version: ver_out };
+    }
+
+    if !apply_now && !should_run_ytdlp_auto_attempt(now_secs) {
+        return YtDlpUpdateOutcome::OutdatedNotified { version: ver_out };
+    }
+    if !apply_now {
+        record_ytdlp_auto_attempt(now_secs);
+    }
+
+    logging::log_line("INFO", &format!("Running yt-dlp -U (current {})", ver_out));
+    let mut upd_cmd = Command::new("yt-dlp");
+    upd_cmd.arg("-U");
+    configure_no_window(&mut upd_cmd);
+
+    let output = match upd_cmd.output().await {
+        Ok(o) => o,
+        Err(e) => {
+            let err = format!("Failed to run yt-dlp -U: {}", e);
+            logging::log_line("WARN", &err);
+            return YtDlpUpdateOutcome::Failed { error: err };
+        }
+    };
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .trim()
+    .to_string();
+    let lower = combined.to_ascii_lowercase();
+
+    if lower.contains("package manager")
+        || lower.contains("externally managed")
+        || lower.contains("winget")
+        || lower.contains("auto-update") && lower.contains("disabled")
+    {
+        let hint =
+            "yt-dlp is managed externally. Update it with: winget upgrade --id yt-dlp.yt-dlp"
+                .to_string();
+        logging::log_line("INFO", &hint);
+        notify("yt-dlp Update", &hint);
+        return YtDlpUpdateOutcome::ExternallyManaged { message: hint };
+    }
+
+    if output.status.success() {
+        let summary = combined
+            .lines()
+            .last()
+            .unwrap_or("yt-dlp updated.")
+            .to_string();
+        logging::log_line("INFO", &format!("yt-dlp update result: {}", summary));
+        notify("yt-dlp Updated", &summary);
+        YtDlpUpdateOutcome::Updated { output: summary }
+    } else {
+        let err = if combined.is_empty() {
+            format!("yt-dlp -U exited with {}", output.status)
+        } else {
+            combined
+                .lines()
+                .last()
+                .unwrap_or("yt-dlp -U failed")
+                .to_string()
+        };
+        logging::log_line("WARN", &err);
+        notify("yt-dlp Update Failed", &err);
+        YtDlpUpdateOutcome::Failed { error: err }
     }
 }
 

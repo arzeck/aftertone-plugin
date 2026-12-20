@@ -12,10 +12,45 @@ use std::sync::Arc;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
-const MAX_CACHED_TRACKS: usize = 8;
-const MAX_BUFFER_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cap per track
+const DEFAULT_MAX_CACHED_TRACKS: usize = 3;
+const DEFAULT_MAX_BUFFER_BYTES: usize = 24 * 1024 * 1024; // 24 MiB cap per track
+const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB global cap
 const SEEK_AHEAD_BYPASS_BYTES: usize = 512 * 1024; // If client requests >512KB ahead of downloaded cursor, bypass to direct range proxy
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLimits {
+    pub max_tracks: usize,
+    pub max_buffer_bytes: usize,
+    pub max_total_bytes: usize,
+}
+
+impl Default for CacheLimits {
+    fn default() -> Self {
+        Self {
+            max_tracks: DEFAULT_MAX_CACHED_TRACKS,
+            max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+        }
+    }
+}
+
+impl CacheLimits {
+    /// Reads optional `AFTERTONE_PLUGIN_CACHE_MB` (clamped `16..=256`, default `64`).
+    pub fn from_env() -> Self {
+        let mb = std::env::var("AFTERTONE_PLUGIN_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(16, 256))
+            .unwrap_or(64);
+        let max_total_bytes = mb * 1024 * 1024;
+        Self {
+            max_tracks: DEFAULT_MAX_CACHED_TRACKS,
+            max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES.min(max_total_bytes),
+            max_total_bytes,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct StreamSnapshot {
@@ -54,6 +89,11 @@ impl SharedStreamBuffer {
     }
 
     pub fn cancel(&self) {
+        self.state_tx.send_modify(|s| {
+            if !s.complete {
+                s.failed = true;
+            }
+        });
         let _ = self.cancel_tx.send(true);
     }
 }
@@ -66,16 +106,49 @@ impl Drop for SharedStreamBuffer {
 
 pub struct AudioStreamCache {
     client: Client,
+    limits: CacheLimits,
     entries: Mutex<HashMap<String, Arc<SharedStreamBuffer>>>,
     order: Mutex<VecDeque<String>>,
 }
 
 impl AudioStreamCache {
     pub fn new(client: Client) -> Self {
+        Self::with_limits(client, CacheLimits::from_env())
+    }
+
+    pub fn with_limits(client: Client, limits: CacheLimits) -> Self {
         Self {
             client,
+            limits,
             entries: Mutex::new(HashMap::new()),
             order: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub async fn cached_count(&self) -> usize {
+        self.entries.lock().await.len()
+    }
+
+    pub async fn tracked_order_len(&self) -> usize {
+        self.order.lock().await.len()
+    }
+
+    async fn evict_over_budget(&self, protect_key: &str) {
+        let mut map = self.entries.lock().await;
+        let mut order = self.order.lock().await;
+
+        let mut total_bytes: usize = map.values().map(|b| b.snapshot().len).sum();
+        while order.len() > self.limits.max_tracks || total_bytes > self.limits.max_total_bytes {
+            let Some(pos) = order.iter().position(|k| k != protect_key) else {
+                break;
+            };
+            let Some(oldest_key) = order.remove(pos) else {
+                break;
+            };
+            if let Some(evicted) = map.remove(&oldest_key) {
+                total_bytes = total_bytes.saturating_sub(evicted.snapshot().len);
+                evicted.cancel();
+            }
         }
     }
 
@@ -118,6 +191,7 @@ impl AudioStreamCache {
         });
 
         let client = self.client.clone();
+        let max_buffer_bytes = self.limits.max_buffer_bytes;
         let url_owned = upstream_url.to_string();
         let mime_owned = fallback_mime.to_string();
         let buf_bg = Arc::clone(&buf);
@@ -158,7 +232,7 @@ impl AudioStreamCache {
                 .unwrap_or(mime_owned);
 
             if let Some(total) = total_len {
-                if total as usize <= MAX_BUFFER_BYTES {
+                if total as usize <= max_buffer_bytes {
                     let mut guard = buf_bg.data.write().await;
                     let extra = (total as usize).saturating_sub(guard.capacity());
                     if extra > 0 {
@@ -184,7 +258,7 @@ impl AudioStreamCache {
                     Some(Ok(chunk)) => {
                         let new_len = {
                             let mut guard = buf_bg.data.write().await;
-                            if guard.len() + chunk.len() > MAX_BUFFER_BYTES {
+                            if guard.len() + chunk.len() > max_buffer_bytes {
                                 buf_bg.state_tx.send_modify(|s| s.failed = true);
                                 if let Some(c) = cache_weak.upgrade() {
                                     c.remove(&key_owned).await;
@@ -197,6 +271,9 @@ impl AudioStreamCache {
                         buf_bg.state_tx.send_modify(|s| {
                             s.len = new_len;
                         });
+                        if let Some(c) = cache_weak.upgrade() {
+                            c.evict_over_budget(&key_owned).await;
+                        }
                     }
                     Some(Err(_)) => {
                         buf_bg.state_tx.send_modify(|s| s.failed = true);
@@ -225,24 +302,21 @@ impl AudioStreamCache {
         {
             let mut map = self.entries.lock().await;
             let mut order = self.order.lock().await;
-            map.insert(key.to_string(), Arc::clone(&buf));
+            if let Some(displaced) = map.insert(key.to_string(), Arc::clone(&buf)) {
+                displaced.cancel();
+            }
             order.retain(|k| k != key);
             order.push_back(key.to_string());
-
-            while order.len() > MAX_CACHED_TRACKS {
-                if let Some(oldest_key) = order.pop_front() {
-                    if let Some(evicted) = map.remove(&oldest_key) {
-                        evicted.cancel();
-                    }
-                }
-            }
         }
+        self.evict_over_budget(key).await;
 
         buf
     }
 
     pub async fn remove(&self, key: &str) {
         let mut map = self.entries.lock().await;
+        let mut order = self.order.lock().await;
+        order.retain(|k| k != key);
         if let Some(removed) = map.remove(key) {
             removed.cancel();
         }
@@ -309,14 +383,6 @@ pub async fn try_serve_from_buffer(
     let has_range = client_headers.contains_key(header::RANGE);
     let mut res_headers = HeaderMap::new();
     res_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    res_headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    res_headers.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Content-Length, Content-Range, Content-Type, Accept-Ranges"),
-    );
     res_headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),

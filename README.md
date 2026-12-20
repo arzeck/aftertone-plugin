@@ -8,18 +8,22 @@ On Windows, `aftertone-plugin.exe` runs silently in the background with **no ter
 
 ## Features
 - **Fast Search & Instant Playback**: JioSaavn-first `/search` with pre-decrypted stream URLs and 5-minute search caching.
-- **Zero-Stutter HTTP 206 Range Proxy**: Downloads each active track once in the background into an LRU RAM buffer (`AudioStreamCache`), serving `HEAD` and sequential `Range` requests straight from memory.
-- **YouTube Fallback**: Concurrently races JioSaavn 320kbps AAC/M4A against `yt-dlp` YouTube audio (`140`/`251`/`bestaudio`) when needed.
-- **Dual Local + Tailscale Routing**: Binds to `127.0.0.1:59876` by default for safety. Toggle **Enable Tailscale Access** in the tray menu (or pass `--tailscale` / `AFTERTONE_PLUGIN_TAILSCALE=1`) to listen on **both** `127.0.0.1:59876` and your Tailscale IPv4 (`<tailscale-ip>:59876`) simultaneously without exposing `0.0.0.0` to LAN.
-- **Verified Pinned Updates**: Updates are only applied when pinned to an explicit release tag or 40-char commit SHA (`AFTERTONE_PLUGIN_UPDATE_REF`) with a verified **SHA-256** checksum (`AFTERTONE_PLUGIN_UPDATE_SHA256` or a release `.sha256` / `SHA256SUMS` asset). Mutable branch execution is refused.
+- **Zero-Stutter HTTP 206 Range Proxy**: Downloads each active track once in the background into a low-memory LRU RAM buffer (`AudioStreamCache`, default `3 × 24 MiB`, capped at `64 MiB` total via `AFTERTONE_PLUGIN_CACHE_MB`), serving `HEAD` and sequential `Range` requests straight from memory.
+- **Audio Quality Selection**: Exposes `HIGH` (320kbps), `MEDIUM` (160kbps), and `LOW` (96kbps data saver) in BitChord's addon settings, threaded end-to-end across `/search`, `/stream/:id`, `/api/stream`, and cache keys.
+- **YouTube Fallback**: Concurrently races JioSaavn AAC/M4A against `yt-dlp` YouTube audio, with honest metadata and automatic 30-day staleness checks.
+- **Live Dual Local + Tailscale Routing**: Binds to `127.0.0.1:59876` by default for safety. Toggle **Enable Tailscale Access** in the tray menu (or pass `--tailscale` / `AFTERTONE_PLUGIN_TAILSCALE=1`) to listen on **both** `127.0.0.1:59876` and your Tailscale IPv4 (`<tailscale-ip>:59876`) simultaneously without exposing `0.0.0.0` to LAN. Automatically attaches/detaches when Tailscale connects or disconnects after boot — no restart needed.
+- **Hardened Local Server**: Validates incoming `Host` headers (`403` on unrecognized hosts), restricts CORS to desktop webviews/loopback/Tailscale (including Electron `Origin: null`), and locks down `/api/stream?url=` with an HTTPS audio-CDN allowlist enforced across redirects.
+- **Verified Updates (App + `yt-dlp`)**: Checks GitHub `/releases/latest` out of the box (strictly verifying **SHA-256** against `aftertone-plugin.exe.sha256` or `SHA256SUMS`; pinned `AFTERTONE_PLUGIN_UPDATE_REF` still supported). Both **App** and **`yt-dlp`** updates support **Notify Only** (default) and **Auto-Update** modes in the tray menu, persisted to `aftertone-plugin.json`.
 - **Windows System Tray App**:
   - Runs completely in the background (no console window in release builds).
   - Tray menu (left-click or right-click icon in Windows hidden app icons):
     - **Copy Local URL** (`http://127.0.0.1:59876/manifest.json`)
-    - **Copy Tailscale URL** (`http://<tailscale-ip>:59876/manifest.json`, shown when Tailscale is enabled and connected)
-    - **Enable Tailscale Access** (persisted toggle that restarts with Local + Tailscale dual listening)
-    - **Check for Updates**
+    - **Copy Tailscale URL** (`http://<tailscale-ip>:59876/manifest.json`, shown dynamically whenever Tailscale is enabled and connected)
+    - **Enable Tailscale Access** (persisted hot toggle — no restart needed)
     - **Run on Startup** (toggles `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AfterTonePlugin`)
+    - **Updates →**
+      - **Check for Updates Now** / **Auto-Update App**
+      - **Update yt-dlp Now** / **Auto-Update yt-dlp**
     - **Exit**
 
 ---
@@ -59,7 +63,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 Optional flags:
 - `-Startup` — Automatically enable **Run on Startup** during installation.
 - `-Port 59876` — Check/verify on a custom port.
-- `-Ref <tag|commit-sha>` — Pin to a specific release tag (e.g. `v1.1.0`) or commit SHA.
+- `-Ref <tag|commit-sha>` — Pin to a specific release tag (e.g. `v1.2.0`) or commit SHA.
 - `-Sha256 <hex>` — Optional expected SHA-256 hex digest override for release verification.
 - `-BuildFromSource` — Skip pre-built GitHub Releases and compile from source.
 - `-Uninstall` — Stop the running app, remove the startup entry, shortcut, and `%APPDATA%\aftertone`.
@@ -67,8 +71,8 @@ Optional flags:
 ### Publishing a Pre-built Release (Maintainers)
 Push a version tag (`v*`) — GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) automatically runs `cargo test --locked`, builds `aftertone-plugin.exe` on `windows-latest`, generates `aftertone-plugin.exe.sha256` and `commit.txt`, and publishes the GitHub Release (also runnable manually via **Actions → Release → Run workflow**):
 ```powershell
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.2.0
+git push origin v1.2.0
 ```
 
 ---
@@ -92,9 +96,10 @@ aftertone-plugin.exe --no-tray --port 59876
 - `--tailscale` (or `AFTERTONE_PLUGIN_TAILSCALE=1`) — Opt in to binding on your Tailscale IPv4 address when connected
 - `--port <PORT>` (or `AFTERTONE_PLUGIN_PORT`, default `59876`)
 - `--no-tray` — Run in headless console mode without the Windows tray icon
-- `--no-auto-update` (or `AFTERTONE_PLUGIN_NO_UPDATE=1`) — Disable automatic update checks on startup
+- `--no-auto-update` (or `AFTERTONE_PLUGIN_NO_UPDATE=1`) — Suppress all startup update checks (app and `yt-dlp`, even in `NotifyOnly` mode); manual tray clicks still work
+- `AFTERTONE_PLUGIN_CACHE_MB` — Override total RAM audio buffer cap in MiB (`16`–`256`, default `64`)
 - `AFTERTONE_PLUGIN_REPO` — Override the GitHub repository (default: `arzeck/aftertone-plugin`)
-- `AFTERTONE_PLUGIN_UPDATE_REF` — Pinned release tag (e.g. `v1.1.0`) or 40-char commit SHA required for updates
+- `AFTERTONE_PLUGIN_UPDATE_REF` — Optional pinned release tag (e.g. `v1.2.0`) or 40-char commit SHA (defaults to `/releases/latest` when unset)
 - `AFTERTONE_PLUGIN_UPDATE_SHA256` — Expected 64-char SHA-256 hex digest (required for pinned commit archives; optional override for releases that ship `.sha256` / `SHA256SUMS`)
 
 ---

@@ -47,6 +47,17 @@ impl TrayController {
     pub fn request_restart(&self) {
         self.restart_requested.store(true, Ordering::SeqCst);
     }
+
+    #[cfg(windows)]
+    pub fn refresh_status(&self) {
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            win::post_refresh_msg(hwnd);
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn refresh_status(&self) {}
 }
 
 /// Parses an `.ico` buffer and returns the slice for the best matching entry (preferring 32x32).
@@ -117,44 +128,27 @@ pub fn format_startup_command(exe_path: &std::path::Path) -> String {
     format!("\"{}\"", exe_path.display())
 }
 
-const TAILSCALE_PREF_FILE: &str = "tailscale.enabled";
-
-fn tailscale_pref_path() -> Option<std::path::PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join(TAILSCALE_PREF_FILE)))
-}
-
-/// Returns true if the user persisted Tailscale access via the tray menu toggle.
+/// Returns true if Tailscale access is enabled in `aftertone-plugin.json` (or legacy `tailscale.enabled`).
 pub fn is_tailscale_pref_enabled() -> bool {
-    tailscale_pref_path().is_some_and(|p| p.exists())
+    crate::settings::load_settings().tailscale_enabled
 }
 
-/// Persists the Tailscale access toggle beside the executable.
+/// Persists the Tailscale access toggle in `aftertone-plugin.json`.
 pub fn set_tailscale_pref_enabled(enable: bool) -> bool {
-    let Some(path) = tailscale_pref_path() else {
-        return false;
-    };
-    if enable {
-        std::fs::write(&path, b"1\n").is_ok()
-    } else if path.exists() {
-        std::fs::remove_file(&path).is_ok()
-    } else {
-        true
-    }
+    let mut settings = crate::settings::load_settings();
+    settings.tailscale_enabled = enable;
+    crate::settings::save_settings(&settings).is_ok()
 }
 
 #[cfg(windows)]
 mod win {
-    use super::{
-        format_startup_command, is_tailscale_pref_enabled, select_best_ico_image,
-        set_tailscale_pref_enabled, TrayController,
-    };
+    use super::{select_best_ico_image, TrayController};
+    use crate::settings::{load_settings, save_settings, UpdateMode};
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::{copy_nonoverlapping, null, null_mut};
-    use std::sync::atomic::Ordering;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
         WPARAM,
@@ -181,7 +175,7 @@ mod win {
         DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetWindowLongPtrW, LoadIconW,
         PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
         SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-        GWLP_USERDATA, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED,
+        GWLP_USERDATA, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_POPUP,
         MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         TPM_RIGHTBUTTON, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
         WM_USER, WNDCLASSEXW,
@@ -194,6 +188,7 @@ mod win {
     const WM_TRAY_CALLBACK: u32 = WM_USER + 1;
     const WM_TRAY_BALLOON: u32 = WM_USER + 2;
     const WM_TRAY_RESTART: u32 = WM_USER + 3;
+    const WM_TRAY_REFRESH: u32 = WM_USER + 4;
 
     const CMD_COPY_LOCAL_URL: usize = 1001;
     const CMD_TOGGLE_STARTUP: usize = 1002;
@@ -201,6 +196,9 @@ mod win {
     const CMD_EXIT: usize = 1004;
     const CMD_COPY_TS_URL: usize = 1005;
     const CMD_TOGGLE_TAILSCALE: usize = 1006;
+    const CMD_TOGGLE_APP_AUTO_UPDATE: usize = 1007;
+    const CMD_UPDATE_YTDLP: usize = 1008;
+    const CMD_TOGGLE_YTDLP_AUTO_UPDATE: usize = 1009;
 
     const CF_UNICODETEXT_VAL: u32 = 13;
 
@@ -213,6 +211,12 @@ mod win {
     pub fn post_restart_msg(hwnd: HWND) {
         unsafe {
             PostMessageW(hwnd, WM_TRAY_RESTART, 0, 0);
+        }
+    }
+
+    pub fn post_refresh_msg(hwnd: HWND) {
+        unsafe {
+            PostMessageW(hwnd, WM_TRAY_REFRESH, 0, 0);
         }
     }
 
@@ -300,7 +304,7 @@ mod win {
                     RegCloseKey(hkey);
                     return false;
                 };
-                let cmd_wide = to_wide(&format_startup_command(&exe_path));
+                let cmd_wide = to_wide(&super::format_startup_command(&exe_path));
                 let byte_len = (cmd_wide.len() * size_of::<u16>()) as u32;
                 RegSetValueExW(
                     hkey,
@@ -366,20 +370,45 @@ mod win {
         }
     }
 
+    pub struct TrayCallbacks {
+        pub on_check_update: Arc<dyn Fn() + Send + Sync>,
+        pub on_update_ytdlp: Arc<dyn Fn() + Send + Sync>,
+        pub on_toggle_tailscale: Arc<dyn Fn(bool) + Send + Sync>,
+    }
+
     struct TrayState {
         local_manifest_url: String,
         local_host: String,
-        tailscale_manifest_url: Option<String>,
-        tailscale_host: Option<String>,
-        tailscale_enabled: bool,
-        status_label: String,
+        commit_short: String,
+        shared_ts_host: Arc<Mutex<Option<String>>>,
+        tailscale_opt_in: Arc<AtomicBool>,
         icon: HICON,
         taskbar_created_msg: u32,
         controller: TrayController,
-        on_check_update: Arc<dyn Fn() + Send + Sync>,
+        callbacks: TrayCallbacks,
     }
 
-    fn add_tray_icon(hwnd: HWND, state: &TrayState) {
+    fn current_ts_host(state: &TrayState) -> Option<String> {
+        state.shared_ts_host.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn format_status_label(state: &TrayState) -> String {
+        let ts_enabled = state.tailscale_opt_in.load(Ordering::SeqCst);
+        match current_ts_host(state) {
+            Some(ts) => format!(
+                "AfterTone ({}) — {} + Tailscale ({})",
+                state.commit_short, state.local_host, ts
+            ),
+            None if ts_enabled => format!(
+                "AfterTone ({}) — {} (Tailscale offline)",
+                state.commit_short, state.local_host
+            ),
+            None => format!("AfterTone ({}) — {}", state.commit_short, state.local_host),
+        }
+    }
+
+    fn update_tray_tooltip(hwnd: HWND, state: &TrayState) {
+        let label = format_status_label(state);
         unsafe {
             let mut nid: NOTIFYICONDATAW = zeroed();
             nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -388,12 +417,28 @@ mod win {
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_CALLBACK;
             nid.hIcon = state.icon;
-            copy_wide_to_buf(&state.status_label, &mut nid.szTip);
+            copy_wide_to_buf(&label, &mut nid.szTip);
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn add_tray_icon(hwnd: HWND, state: &TrayState) {
+        let label = format_status_label(state);
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_ICON_ID;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAY_CALLBACK;
+            nid.hIcon = state.icon;
+            copy_wide_to_buf(&label, &mut nid.szTip);
             Shell_NotifyIconW(NIM_ADD, &nid);
         }
     }
 
     fn show_balloon(hwnd: HWND, state: &TrayState, title: &str, body: &str) {
+        let label = format_status_label(state);
         unsafe {
             let mut nid: NOTIFYICONDATAW = zeroed();
             nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -403,7 +448,7 @@ mod win {
             nid.uCallbackMessage = WM_TRAY_CALLBACK;
             nid.hIcon = state.icon;
             nid.dwInfoFlags = NIIF_INFO;
-            copy_wide_to_buf(&state.status_label, &mut nid.szTip);
+            copy_wide_to_buf(&label, &mut nid.szTip);
             copy_wide_to_buf(title, &mut nid.szInfoTitle);
             copy_wide_to_buf(body, &mut nid.szInfo);
             Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -427,25 +472,31 @@ mod win {
                 return;
             }
 
-            let status_w = to_wide(&state.status_label);
+            let settings = load_settings();
+            let status_label = format_status_label(state);
+            let status_w = to_wide(&status_label);
             let copy_local_w = to_wide(&format!("Copy Local URL ({})", state.local_host));
-            let update_w = to_wide("Check for Updates");
             let ts_toggle_w = to_wide("Enable Tailscale Access");
             let startup_w = to_wide("Run on Startup");
+            let updates_w = to_wide("Updates");
+            let check_app_w = to_wide("Check for Updates Now");
+            let auto_app_w = to_wide("Auto-Update App");
+            let update_yt_w = to_wide("Update yt-dlp Now");
+            let auto_yt_w = to_wide("Auto-Update yt-dlp");
             let exit_w = to_wide("Exit");
 
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_w.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, CMD_COPY_LOCAL_URL, copy_local_w.as_ptr());
 
-            if let Some(ref ts_host) = state.tailscale_host {
+            if let Some(ts_host) = current_ts_host(state) {
                 let copy_ts_w = to_wide(&format!("Copy Tailscale URL ({})", ts_host));
                 AppendMenuW(menu, MF_STRING, CMD_COPY_TS_URL, copy_ts_w.as_ptr());
             }
 
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-            let ts_flags = if state.tailscale_enabled || is_tailscale_pref_enabled() {
+            let ts_flags = if state.tailscale_opt_in.load(Ordering::SeqCst) {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING | MF_UNCHECKED
@@ -459,7 +510,53 @@ mod win {
             };
             AppendMenuW(menu, startup_flags, CMD_TOGGLE_STARTUP, startup_w.as_ptr());
 
-            AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE, update_w.as_ptr());
+            let updates_menu = CreatePopupMenu();
+            if updates_menu != 0 {
+                AppendMenuW(
+                    updates_menu,
+                    MF_STRING,
+                    CMD_CHECK_UPDATE,
+                    check_app_w.as_ptr(),
+                );
+                let app_auto_flags = if settings.app_update_mode == UpdateMode::AutoUpdate {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                AppendMenuW(
+                    updates_menu,
+                    app_auto_flags,
+                    CMD_TOGGLE_APP_AUTO_UPDATE,
+                    auto_app_w.as_ptr(),
+                );
+                AppendMenuW(updates_menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(
+                    updates_menu,
+                    MF_STRING,
+                    CMD_UPDATE_YTDLP,
+                    update_yt_w.as_ptr(),
+                );
+                let yt_auto_flags = if settings.ytdlp_update_mode == UpdateMode::AutoUpdate {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                AppendMenuW(
+                    updates_menu,
+                    yt_auto_flags,
+                    CMD_TOGGLE_YTDLP_AUTO_UPDATE,
+                    auto_yt_w.as_ptr(),
+                );
+                AppendMenuW(
+                    menu,
+                    MF_POPUP | MF_STRING,
+                    updates_menu as usize,
+                    updates_w.as_ptr(),
+                );
+            } else {
+                AppendMenuW(menu, MF_STRING, CMD_CHECK_UPDATE, check_app_w.as_ptr());
+            }
+
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, CMD_EXIT, exit_w.as_ptr());
 
@@ -514,6 +611,11 @@ mod win {
                 return 0;
             }
 
+            if msg == WM_TRAY_REFRESH {
+                update_tray_tooltip(hwnd, state);
+                return 0;
+            }
+
             if msg == WM_TRAY_RESTART {
                 remove_tray_icon(hwnd);
                 PostQuitMessage(0);
@@ -545,8 +647,9 @@ mod win {
                         }
                     }
                     CMD_COPY_TS_URL => {
-                        if let Some(ref ts_url) = state.tailscale_manifest_url {
-                            if copy_text_to_clipboard(hwnd, ts_url) {
+                        if let Some(ts_host) = current_ts_host(state) {
+                            let ts_url = format!("http://{}/manifest.json", ts_host);
+                            if copy_text_to_clipboard(hwnd, &ts_url) {
                                 show_balloon(
                                     hwnd,
                                     state,
@@ -557,20 +660,55 @@ mod win {
                         }
                     }
                     CMD_TOGGLE_TAILSCALE => {
-                        let currently = is_tailscale_pref_enabled();
+                        let currently = state.tailscale_opt_in.load(Ordering::SeqCst);
                         let next = !currently;
-                        if set_tailscale_pref_enabled(next) {
+                        if super::set_tailscale_pref_enabled(next) {
+                            state.tailscale_opt_in.store(next, Ordering::SeqCst);
+                            (state.callbacks.on_toggle_tailscale)(next);
                             let msg = if next {
-                                "Tailscale access enabled. Restarting to listen on Local + Tailscale..."
+                                "Tailscale access enabled (attaching listener automatically when connected)."
                             } else {
-                                "Tailscale access disabled. Restarting in local-only mode..."
+                                "Tailscale access disabled (listening locally only)."
                             };
+                            update_tray_tooltip(hwnd, state);
                             show_balloon(hwnd, state, "Tailscale Access", msg);
-                            state.controller.request_restart();
                         }
                     }
                     CMD_CHECK_UPDATE => {
-                        (state.on_check_update)();
+                        (state.callbacks.on_check_update)();
+                    }
+                    CMD_TOGGLE_APP_AUTO_UPDATE => {
+                        let mut s = load_settings();
+                        s.app_update_mode = match s.app_update_mode {
+                            UpdateMode::AutoUpdate => UpdateMode::NotifyOnly,
+                            UpdateMode::NotifyOnly => UpdateMode::AutoUpdate,
+                        };
+                        if save_settings(&s).is_ok() {
+                            let msg = match s.app_update_mode {
+                                UpdateMode::AutoUpdate => "App auto-update enabled (verified releases install automatically).",
+                                UpdateMode::NotifyOnly => "App updates set to notify only.",
+                            };
+                            show_balloon(hwnd, state, "App Update Mode", msg);
+                        }
+                    }
+                    CMD_UPDATE_YTDLP => {
+                        (state.callbacks.on_update_ytdlp)();
+                    }
+                    CMD_TOGGLE_YTDLP_AUTO_UPDATE => {
+                        let mut s = load_settings();
+                        s.ytdlp_update_mode = match s.ytdlp_update_mode {
+                            UpdateMode::AutoUpdate => UpdateMode::NotifyOnly,
+                            UpdateMode::NotifyOnly => UpdateMode::AutoUpdate,
+                        };
+                        if save_settings(&s).is_ok() {
+                            let msg = match s.ytdlp_update_mode {
+                                UpdateMode::AutoUpdate => {
+                                    "yt-dlp auto-update enabled (runs when >30 days old)."
+                                }
+                                UpdateMode::NotifyOnly => "yt-dlp updates set to notify only.",
+                            };
+                            show_balloon(hwnd, state, "yt-dlp Update Mode", msg);
+                        }
                     }
                     CMD_TOGGLE_STARTUP => {
                         let currently = is_startup_enabled();
@@ -604,30 +742,19 @@ mod win {
 
     pub fn run_tray_loop(
         local_host: &str,
-        tailscale_host: Option<&str>,
-        tailscale_enabled: bool,
+        shared_ts_host: Arc<Mutex<Option<String>>>,
+        tailscale_opt_in: Arc<AtomicBool>,
         commit_short: &str,
         controller: TrayController,
-        on_check_update: Arc<dyn Fn() + Send + Sync>,
+        callbacks: TrayCallbacks,
     ) {
         let local_manifest_url = format!("http://{}/manifest.json", local_host);
-        let tailscale_manifest_url = tailscale_host.map(|h| format!("http://{}/manifest.json", h));
-        let status_label = match tailscale_host {
-            Some(ts) => format!(
-                "AfterTone ({}) — {} + Tailscale ({})",
-                commit_short, local_host, ts
+        let initial_ts = shared_ts_host.lock().ok().and_then(|g| g.clone());
+        let startup_body = match initial_ts {
+            Some(ts_host) => format!(
+                "Local: {}\nTailscale: http://{}/manifest.json",
+                local_manifest_url, ts_host
             ),
-            None if tailscale_enabled => {
-                format!(
-                    "AfterTone ({}) — {} (Tailscale offline)",
-                    commit_short, local_host
-                )
-            }
-            None => format!("AfterTone ({}) — {}", commit_short, local_host),
-        };
-
-        let startup_body = match tailscale_manifest_url {
-            Some(ref ts_url) => format!("Local: {}\nTailscale: {}", local_manifest_url, ts_url),
             None => format!("BitChord Addon URL:\n{}", local_manifest_url),
         };
 
@@ -641,14 +768,13 @@ mod win {
             let state = Box::new(TrayState {
                 local_manifest_url,
                 local_host: local_host.to_string(),
-                tailscale_manifest_url,
-                tailscale_host: tailscale_host.map(|s| s.to_string()),
-                tailscale_enabled,
-                status_label,
+                commit_short: commit_short.to_string(),
+                shared_ts_host,
+                tailscale_opt_in,
                 icon,
                 taskbar_created_msg: RegisterWindowMessageW(taskbar_msg_name.as_ptr()),
                 controller: controller.clone(),
-                on_check_update,
+                callbacks,
             });
             let state_ptr = Box::into_raw(state);
 
@@ -712,11 +838,18 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     acquire_single_instance, is_startup_enabled, run_tray_loop, set_startup_enabled,
-    SingleInstanceGuard,
+    SingleInstanceGuard, TrayCallbacks,
 };
 
 #[cfg(not(windows))]
 pub struct SingleInstanceGuard;
+
+#[cfg(not(windows))]
+pub struct TrayCallbacks {
+    pub on_check_update: Arc<dyn Fn() + Send + Sync>,
+    pub on_update_ytdlp: Arc<dyn Fn() + Send + Sync>,
+    pub on_toggle_tailscale: Arc<dyn Fn(bool) + Send + Sync>,
+}
 
 #[cfg(not(windows))]
 pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
@@ -736,10 +869,10 @@ pub fn set_startup_enabled(_enable: bool) -> bool {
 #[cfg(not(windows))]
 pub fn run_tray_loop(
     _local_host: &str,
-    _tailscale_host: Option<&str>,
-    _tailscale_enabled: bool,
+    _shared_ts_host: Arc<Mutex<Option<String>>>,
+    _tailscale_opt_in: Arc<std::sync::atomic::AtomicBool>,
     _commit_short: &str,
     _controller: TrayController,
-    _on_check_update: Arc<dyn Fn() + Send + Sync>,
+    _callbacks: TrayCallbacks,
 ) {
 }

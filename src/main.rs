@@ -1,21 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use clap::Parser;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 use aftertone_plugin::logging;
 use aftertone_plugin::network::detect_tailscale_ip;
 use aftertone_plugin::server::{build_router, AppState};
+use aftertone_plugin::settings::{load_settings, UpdateMode};
 use aftertone_plugin::tray::{
-    acquire_single_instance, is_tailscale_pref_enabled, run_tray_loop, TrayController,
+    acquire_single_instance, run_tray_loop, TrayCallbacks, TrayController,
 };
 use aftertone_plugin::updater::{
-    check_and_apply_update, cleanup_old_binaries, current_commit, short_sha, spawn_relaunch,
-    UpdateConfig, UpdateOutcome,
+    check_and_apply_update, check_or_update_ytdlp, cleanup_old_binaries, current_commit, short_sha,
+    spawn_relaunch, UpdateConfig, UpdateOutcome,
 };
 
 #[derive(Parser, Debug)]
@@ -68,16 +69,28 @@ fn spawn_update_task(
         }
 
         let tray_for_notify = tray_controller.clone();
-        let outcome = check_and_apply_update(&config, &in_flight, move |title, body| {
-            if let Some(ref tc) = tray_for_notify {
-                tc.show_balloon(title, body);
-            } else {
-                println!("[updater] {}: {}", title, body);
-            }
-        })
+        let apply_if_available =
+            manual || config.mode == aftertone_plugin::settings::UpdateMode::AutoUpdate;
+        let outcome = check_and_apply_update(
+            &config,
+            &in_flight,
+            apply_if_available,
+            move |title, body| {
+                if let Some(ref tc) = tray_for_notify {
+                    tc.show_balloon(title, body);
+                } else {
+                    println!("[updater] {}: {}", title, body);
+                }
+            },
+        )
         .await;
 
         match outcome {
+            UpdateOutcome::UpdateAvailableNotified { version } => {
+                if tray_controller.is_none() {
+                    println!("[updater] Update {} available.", version);
+                }
+            }
             UpdateOutcome::Updated {
                 to_sha, message, ..
             } => {
@@ -150,6 +163,160 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+fn spawn_ytdlp_update_task(
+    handle: &tokio::runtime::Handle,
+    mode: UpdateMode,
+    tray_controller: Option<TrayController>,
+    manual: bool,
+) {
+    handle.spawn(async move {
+        if !manual {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+        }
+        let tray_for_notify = tray_controller.clone();
+        let _ = check_or_update_ytdlp(mode, manual, move |title, body| {
+            if let Some(ref tc) = tray_for_notify {
+                tc.show_balloon(title, body);
+            } else {
+                println!("[yt-dlp] {}: {}", title, body);
+            }
+        })
+        .await;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tailscale_watcher(
+    handle: &tokio::runtime::Handle,
+    state: AppState,
+    app: axum::Router,
+    port: u16,
+    opt_in: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+    shared_ts_host: Arc<Mutex<Option<String>>>,
+    tray_controller: TrayController,
+    initial_host: Option<String>,
+    initial_shutdown: Option<watch::Sender<bool>>,
+) {
+    handle.spawn(async move {
+        let mut active_host = initial_host;
+        let mut active_shutdown = initial_shutdown;
+
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                _ = wake.notified() => {}
+            }
+
+            let wanted = opt_in.load(Ordering::SeqCst);
+            if !wanted {
+                if let Some(tx) = active_shutdown.take() {
+                    let _ = tx.send(true);
+                }
+                if active_host.take().is_some() {
+                    state.set_tailscale_host(None).await;
+                    if let Ok(mut g) = shared_ts_host.lock() {
+                        *g = None;
+                    }
+                    logging::log_line("INFO", "Tailscale listener stopped (disabled).");
+                    tray_controller.refresh_status();
+                }
+                continue;
+            }
+
+            let detected = tokio::task::spawn_blocking(detect_tailscale_ip)
+                .await
+                .ok()
+                .flatten();
+            let desired_host = detected.map(|ip| format!("{}:{}", ip, port));
+
+            if desired_host == active_host {
+                continue;
+            }
+
+            if let Some(tx) = active_shutdown.take() {
+                let _ = tx.send(true);
+            }
+
+            match desired_host {
+                Some(ts_addr) => match TcpListener::bind(&ts_addr).await {
+                    Ok(listener) => {
+                        let (tx, mut rx) = watch::channel(false);
+                        let ts_app = app.clone();
+                        tokio::spawn(async move {
+                            let _ = axum::serve(listener, ts_app)
+                                .with_graceful_shutdown(async move {
+                                    let _ = rx.wait_for(|&stop| stop).await;
+                                })
+                                .await;
+                        });
+                        active_shutdown = Some(tx);
+                        active_host = Some(ts_addr.clone());
+                        state.set_tailscale_host(Some(ts_addr.clone())).await;
+                        if let Ok(mut g) = shared_ts_host.lock() {
+                            *g = Some(ts_addr.clone());
+                        }
+                        logging::log_line(
+                            "INFO",
+                            &format!("Tailscale listener attached on http://{}", ts_addr),
+                        );
+                        tray_controller.refresh_status();
+                        tray_controller.show_balloon(
+                            "Tailscale Connected",
+                            &format!("Also listening at:\nhttp://{}/manifest.json", ts_addr),
+                        );
+                    }
+                    Err(e) => {
+                        active_host = None;
+                        state.set_tailscale_host(None).await;
+                        if let Ok(mut g) = shared_ts_host.lock() {
+                            *g = None;
+                        }
+                        logging::log_line(
+                            "WARN",
+                            &format!(
+                                "Tailscale listener bind failed on {}: {} (retrying)",
+                                ts_addr, e
+                            ),
+                        );
+                        tray_controller.refresh_status();
+                    }
+                },
+                None => {
+                    active_host = None;
+                    state.set_tailscale_host(None).await;
+                    if let Ok(mut g) = shared_ts_host.lock() {
+                        *g = None;
+                    }
+                    logging::log_line("INFO", "Tailscale disconnected; listening locally only.");
+                    tray_controller.refresh_status();
+                }
+            }
+        }
+    });
+}
+
+fn spawn_keep_alive_loop(handle: &tokio::runtime::Handle, state: AppState) {
+    handle.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let last = state.last_activity_secs();
+            if last == 0 {
+                continue;
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if now.saturating_sub(last) <= 15 * 60 {
+                state.resolver.keep_alive().await;
+            }
+        }
+    });
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = Args::parse();
     cleanup_old_binaries();
@@ -179,14 +346,18 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .filter(|s| !s.is_empty())
     });
 
-    let tailscale_opt_in = args.tailscale
+    let plugin_settings = load_settings();
+    let tailscale_opt_in_bool = args.tailscale
         || std::env::var("AFTERTONE_PLUGIN_TAILSCALE")
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false)
-        || is_tailscale_pref_enabled();
+        || plugin_settings.tailscale_enabled;
+    let tailscale_opt_in = Arc::new(AtomicBool::new(tailscale_opt_in_bool));
+    let tailscale_wake = Arc::new(Notify::new());
 
-    let detected_tailscale = if tailscale_opt_in || explicit_host.as_deref() == Some("0.0.0.0") {
+    let detected_tailscale = if tailscale_opt_in_bool || explicit_host.as_deref() == Some("0.0.0.0")
+    {
         detect_tailscale_ip()
     } else {
         None
@@ -200,94 +371,116 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .enable_all()
         .build()?;
 
-    let (local_host, tailscale_host) = rt.block_on(async {
-        let primary_addr = format!("{}:{}", primary_bind_host, args.port);
-        let primary_listener = TcpListener::bind(&primary_addr).await.map_err(|e| {
-            let msg = format!("Failed to bind {}: {}", primary_addr, e);
-            logging::log_line("ERROR", &msg);
-            msg
-        })?;
-        let actual_port = primary_listener.local_addr()?.port();
+    let (local_host, actual_port, tailscale_host, initial_ts_shutdown, state, app) = rt.block_on(
+        async {
+            let primary_addr = format!("{}:{}", primary_bind_host, args.port);
+            let primary_listener = TcpListener::bind(&primary_addr).await.map_err(|e| {
+                let msg = format!("Failed to bind {}: {}", primary_addr, e);
+                logging::log_line("ERROR", &msg);
+                msg
+            })?;
+            let actual_port = primary_listener.local_addr()?.port();
 
-        let local_host = match explicit_host {
-            Some(ref h) if h != "0.0.0.0" => format!("{}:{}", h, actual_port),
-            _ => format!("127.0.0.1:{}", actual_port),
-        };
+            let local_host = match explicit_host {
+                Some(ref h) if h != "0.0.0.0" => format!("{}:{}", h, actual_port),
+                _ => format!("127.0.0.1:{}", actual_port),
+            };
 
-        // When Tailscale is enabled and detected, bind a second listener directly on the Tailscale IPv4
-        // so both localhost and Tailscale work simultaneously (without exposing 0.0.0.0 to LAN).
-        let mut active_ts_host: Option<String> = None;
-        let mut ts_listener: Option<TcpListener> = None;
+            let mut active_ts_host: Option<String> = None;
+            let mut ts_listener: Option<TcpListener> = None;
 
-        match (&explicit_host, &detected_tailscale) {
-            (Some(h), Some(ts_ip)) if h == "0.0.0.0" || h == ts_ip => {
-                active_ts_host = Some(format!("{}:{}", ts_ip, actual_port));
-            }
-            (None, Some(ts_ip)) if tailscale_opt_in => {
-                let ts_addr = format!("{}:{}", ts_ip, actual_port);
-                match TcpListener::bind(&ts_addr).await {
-                    Ok(listener) => {
-                        active_ts_host = Some(ts_addr);
-                        ts_listener = Some(listener);
-                    }
-                    Err(e) => {
-                        logging::log_line(
-                            "WARN",
-                            &format!(
-                                "Failed to bind Tailscale address {}: {} (continuing on {})",
-                                ts_addr, e, primary_addr
-                            ),
-                        );
+            match (&explicit_host, &detected_tailscale) {
+                (Some(h), Some(ts_ip)) if h == "0.0.0.0" || h == ts_ip => {
+                    active_ts_host = Some(format!("{}:{}", ts_ip, actual_port));
+                }
+                (None, Some(ts_ip)) if tailscale_opt_in_bool => {
+                    let ts_addr = format!("{}:{}", ts_ip, actual_port);
+                    match TcpListener::bind(&ts_addr).await {
+                        Ok(listener) => {
+                            active_ts_host = Some(ts_addr);
+                            ts_listener = Some(listener);
+                        }
+                        Err(e) => {
+                            logging::log_line(
+                                "WARN",
+                                &format!(
+                                    "Failed to bind Tailscale address {}: {} (continuing on {})",
+                                    ts_addr, e, primary_addr
+                                ),
+                            );
+                        }
                     }
                 }
+                (None, None) if tailscale_opt_in_bool => {
+                    logging::log_line(
+                        "INFO",
+                        "Tailscale access is enabled, but Tailscale is not connected; listening locally only.",
+                    );
+                }
+                _ => {}
             }
-            (None, None) if tailscale_opt_in => {
-                logging::log_line(
+
+            match &active_ts_host {
+                Some(ts_host) => logging::log_line(
                     "INFO",
-                    "Tailscale access is enabled, but Tailscale is not connected; listening locally only.",
-                );
+                    &format!(
+                        "Listening on http://{} and http://{} (tailscale=true)",
+                        local_host, ts_host
+                    ),
+                ),
+                None => logging::log_line(
+                    "INFO",
+                    &format!(
+                        "Listening on http://{} (bind={}, tailscale=false)",
+                        local_host, primary_addr
+                    ),
+                ),
             }
-            _ => {}
-        }
 
-        match &active_ts_host {
-            Some(ts_host) => logging::log_line(
-                "INFO",
-                &format!(
-                    "Listening on http://{} and http://{} (tailscale=true)",
-                    local_host, ts_host
-                ),
-            ),
-            None => logging::log_line(
-                "INFO",
-                &format!(
-                    "Listening on http://{} (bind={}, tailscale=false)",
-                    local_host, primary_addr
-                ),
-            ),
-        }
-
-        let state = AppState::new(local_host.clone()).with_tailscale_host(active_ts_host.clone());
-        let warmup_state = state.clone();
-        tokio::spawn(async move {
-            warmup_state.warm_up().await;
-        });
-
-        let app = build_router(state);
-        if let Some(extra_listener) = ts_listener {
-            let ts_app = app.clone();
+            let state = AppState::new(local_host.clone())
+                .with_explicit_host(explicit_host.clone())
+                .with_tailscale_host(active_ts_host.clone());
+            let warmup_state = state.clone();
             tokio::spawn(async move {
-                let _ = axum::serve(extra_listener, ts_app).await;
+                warmup_state.warm_up().await;
             });
-        }
-        tokio::spawn(async move {
-            let _ = axum::serve(primary_listener, app).await;
-        });
 
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((local_host, active_ts_host))
-    })?;
+            let app = build_router(state.clone());
+            let initial_ts_shutdown = if let Some(extra_listener) = ts_listener {
+                let (tx, mut rx) = watch::channel(false);
+                let ts_app = app.clone();
+                tokio::spawn(async move {
+                    let _ = axum::serve(extra_listener, ts_app)
+                        .with_graceful_shutdown(async move {
+                            let _ = rx.wait_for(|&stop| stop).await;
+                        })
+                        .await;
+                });
+                Some(tx)
+            } else {
+                None
+            };
+            let primary_app = app.clone();
+            tokio::spawn(async move {
+                let _ = axum::serve(primary_listener, primary_app).await;
+            });
 
-    let update_config = UpdateConfig::from_env(args.no_auto_update);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                local_host,
+                actual_port,
+                active_ts_host,
+                initial_ts_shutdown,
+                state,
+                app,
+            ))
+        },
+    )?;
+
+    spawn_keep_alive_loop(rt.handle(), state.clone());
+
+    let shared_ts_host = Arc::new(Mutex::new(tailscale_host.clone()));
+    let update_config =
+        UpdateConfig::from_env_with_mode(args.no_auto_update, plugin_settings.app_update_mode);
     let update_in_flight = Arc::new(AtomicBool::new(false));
     let commit = current_commit();
     let commit_display = short_sha(&commit).to_string();
@@ -306,11 +499,27 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if update_config.enabled && !cfg!(debug_assertions) {
             spawn_update_task(
                 rt.handle(),
-                update_config,
+                update_config.clone(),
                 Arc::clone(&update_in_flight),
                 None,
                 Some(Arc::clone(&restart_notify)),
                 false,
+            );
+            spawn_ytdlp_update_task(rt.handle(), plugin_settings.ytdlp_update_mode, None, false);
+        }
+
+        if explicit_host.is_none() {
+            spawn_tailscale_watcher(
+                rt.handle(),
+                state,
+                app,
+                actual_port,
+                Arc::clone(&tailscale_opt_in),
+                Arc::clone(&tailscale_wake),
+                Arc::clone(&shared_ts_host),
+                TrayController::new(),
+                tailscale_host,
+                initial_ts_shutdown,
             );
         }
 
@@ -323,6 +532,21 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         })
     } else {
         let tray_controller = TrayController::new();
+        if explicit_host.is_none() {
+            spawn_tailscale_watcher(
+                rt.handle(),
+                state,
+                app,
+                actual_port,
+                Arc::clone(&tailscale_opt_in),
+                Arc::clone(&tailscale_wake),
+                Arc::clone(&shared_ts_host),
+                tray_controller.clone(),
+                tailscale_host,
+                initial_ts_shutdown,
+            );
+        }
+
         if update_config.enabled && !cfg!(debug_assertions) {
             spawn_update_task(
                 rt.handle(),
@@ -332,33 +556,67 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 None,
                 false,
             );
+            spawn_ytdlp_update_task(
+                rt.handle(),
+                plugin_settings.ytdlp_update_mode,
+                Some(tray_controller.clone()),
+                false,
+            );
         }
 
-        let rt_handle = rt.handle().clone();
+        let rt_handle_app = rt.handle().clone();
         let manual_cfg = UpdateConfig {
             enabled: true,
             ..update_config
         };
         let manual_in_flight = Arc::clone(&update_in_flight);
-        let manual_tray = tray_controller.clone();
+        let manual_tray_app = tray_controller.clone();
         let on_check_update = Arc::new(move || {
+            let latest_mode = load_settings().app_update_mode;
+            let cfg = UpdateConfig {
+                mode: latest_mode,
+                ..manual_cfg.clone()
+            };
             spawn_update_task(
-                &rt_handle,
-                manual_cfg.clone(),
+                &rt_handle_app,
+                cfg,
                 Arc::clone(&manual_in_flight),
-                Some(manual_tray.clone()),
+                Some(manual_tray_app.clone()),
                 None,
                 true,
             );
         });
 
+        let rt_handle_yt = rt.handle().clone();
+        let manual_tray_yt = tray_controller.clone();
+        let on_update_ytdlp = Arc::new(move || {
+            let latest_mode = load_settings().ytdlp_update_mode;
+            spawn_ytdlp_update_task(
+                &rt_handle_yt,
+                latest_mode,
+                Some(manual_tray_yt.clone()),
+                true,
+            );
+        });
+
+        let wake_for_tray = Arc::clone(&tailscale_wake);
+        let on_toggle_tailscale = Arc::new(move |_enabled: bool| {
+            wake_for_tray.notify_one();
+        });
+
+        let callbacks = TrayCallbacks {
+            on_check_update,
+            on_update_ytdlp,
+            on_toggle_tailscale,
+        };
+
         run_tray_loop(
             &local_host,
-            tailscale_host.as_deref(),
+            shared_ts_host,
             tailscale_opt_in,
             &commit_display,
             tray_controller.clone(),
-            on_check_update,
+            callbacks,
         );
         tray_controller.should_restart()
     };
