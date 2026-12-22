@@ -141,6 +141,36 @@ try {
     Assert-Equal (Find-Sha256InChecksumFile "$otherHash  other.exe`n$validHash  aftertone-plugin.exe`n" "aftertone-plugin.exe") $validHash "Selects matching entry from SHA256SUMS"
     Assert-True ($null -eq (Find-Sha256InChecksumFile "$otherHash  other.exe`n" "aftertone-plugin.exe")) "Returns null when filename missing from SHA256SUMS"
     Assert-True ($null -eq (Find-Sha256InChecksumFile "not-a-hash  aftertone-plugin.exe" "aftertone-plugin.exe")) "Rejects invalid hash"
+
+    # 10. Upgrade / existing-install helpers
+    Assert-True (Test-IsSameInstalledBinary ([PSCustomObject]@{ Sha256 = $validHash }) $validHash.ToUpperInvariant()) "Same SHA-256 detected (case-insensitive)"
+    Assert-True (-not (Test-IsSameInstalledBinary ([PSCustomObject]@{ Sha256 = $validHash }) $otherHash)) "Different SHA-256 triggers update"
+    Assert-True (-not (Test-IsSameInstalledBinary $null $validHash)) "Null existing install triggers fresh install"
+    Assert-Equal (Format-VersionLabel "1.1.0" "e354d14425a67") "v1.1.0, commit e354d14" "Format-VersionLabel with version and commit"
+    Assert-Equal (Format-VersionLabel "v1.2.0" "") "v1.2.0" "Format-VersionLabel with v-prefixed version only"
+    Assert-Equal (Format-VersionLabel "" "2b91270abcdef") "commit 2b91270" "Format-VersionLabel with commit only"
+
+    $commitRollbackDir = Join-Path $TempDir "commit-rollback"
+    New-Item -ItemType Directory -Force -Path $commitRollbackDir | Out-Null
+    $commitPath = Join-Path $commitRollbackDir "commit.txt"
+    $commitBak = Join-Path $commitRollbackDir "commit.txt.install.old"
+    Set-Content -LiteralPath $commitBak -Value "oldcommit" -Encoding Ascii -NoNewline
+    Set-Content -LiteralPath $commitPath -Value "newcommit" -Encoding Ascii -NoNewline
+    Restore-PreviousCommitFile -BackupCommitPath $commitBak -CommitPath $commitPath
+    Assert-Equal (Get-Content -LiteralPath $commitPath -Raw) "oldcommit" "Restore-PreviousCommitFile restores old commit"
+    Assert-True (-not (Test-Path -LiteralPath $commitBak)) "Backup commit file removed after rollback"
+
+    $assetSrc = Join-Path $TempDir "asset-src"
+    $assetDst = Join-Path $TempDir "asset-dst"
+    New-Item -ItemType Directory -Force -Path $assetSrc | Out-Null
+    New-Item -ItemType Directory -Force -Path $assetDst | Out-Null
+    Set-Content -LiteralPath (Join-Path $assetSrc "README.md") -Value "NEW_README" -Encoding Ascii -NoNewline
+    Set-Content -LiteralPath (Join-Path $assetSrc "aftertone.ico") -Value "NEW_ICO" -Encoding Ascii -NoNewline
+    Set-Content -LiteralPath (Join-Path $assetDst "aftertone-plugin.json") -Value '{"tailscale_enabled":true}' -Encoding Ascii -NoNewline
+    Update-InstalledAssets -RepoRoot $assetSrc -ManifestDir "" -InstallDir $assetDst -InstalledIcon (Join-Path $assetDst "aftertone.ico")
+    Assert-Equal (Get-Content -LiteralPath (Join-Path $assetDst "README.md") -Raw) "NEW_README" "Update-InstalledAssets updates README.md"
+    Assert-Equal (Get-Content -LiteralPath (Join-Path $assetDst "aftertone.ico") -Raw) "NEW_ICO" "Update-InstalledAssets updates aftertone.ico"
+    Assert-Equal (Get-Content -LiteralPath (Join-Path $assetDst "aftertone-plugin.json") -Raw) '{"tailscale_enabled":true}' "Update-InstalledAssets preserves aftertone-plugin.json"
 } finally {
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -527,6 +527,105 @@ function Save-PrebuiltRelease($Release, [string]$OutDir, [string]$BinaryName, [s
     }
 }
 
+function Get-InstalledPluginInfo([string]$ExePath, [string]$InstallRoot, [int]$TargetPort) {
+    if (-not (Test-Path -LiteralPath $ExePath)) {
+        return $null
+    }
+    $exeHash = $null
+    try {
+        $exeHash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    } catch { }
+
+    $commit = $null
+    $commitPath = Join-Path $InstallRoot "commit.txt"
+    if (Test-Path -LiteralPath $commitPath) {
+        $raw = (Get-Content -LiteralPath $commitPath -Raw -ErrorAction SilentlyContinue)
+        if ($raw -and $raw.Trim() -match '^[0-9a-fA-F]{7,40}$') {
+            $commit = $raw.Trim()
+        }
+    }
+
+    $runningVersion = $null
+    $runningHealthy = $false
+    try {
+        $manifestResp = Invoke-WebRequest -Uri "http://127.0.0.1:${TargetPort}/manifest.json" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        if ($manifestResp.StatusCode -eq 200 -and -not [string]::IsNullOrWhiteSpace($manifestResp.Content)) {
+            $manifest = $manifestResp.Content | ConvertFrom-Json
+            if ($manifest -and $manifest.id -eq "aftertone-plugin") {
+                $runningHealthy = $true
+                if ($manifest.version) {
+                    $runningVersion = [string]$manifest.version
+                }
+            }
+        }
+    } catch { }
+
+    return [PSCustomObject]@{
+        ExePath        = $ExePath
+        Sha256         = $exeHash
+        Commit         = $commit
+        RunningVersion = $runningVersion
+        RunningHealthy = $runningHealthy
+    }
+}
+
+function Test-IsSameInstalledBinary($InstalledInfo, [string]$NewExeHash) {
+    if ($null -eq $InstalledInfo -or [string]::IsNullOrWhiteSpace($InstalledInfo.Sha256) -or [string]::IsNullOrWhiteSpace($NewExeHash)) {
+        return $false
+    }
+    return ($InstalledInfo.Sha256.Trim().ToLowerInvariant() -eq $NewExeHash.Trim().ToLowerInvariant())
+}
+
+function Format-VersionLabel([string]$Version, [string]$Commit) {
+    $parts = @()
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $v = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
+        $parts += $v
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Commit) -and $Commit.Length -ge 7) {
+        $parts += "commit $($Commit.Substring(0, 7))"
+    }
+    if ($parts.Count -eq 0) {
+        return "unknown version"
+    }
+    return ($parts -join ", ")
+}
+
+function Update-InstalledAssets([string]$RepoRoot, [string]$ManifestDir, [string]$InstallDir, [string]$InstalledIcon) {
+    foreach ($extra in @("README.md", "LICENSE")) {
+        if ($RepoRoot) {
+            $src = Join-Path $RepoRoot $extra
+            if (Test-Path -LiteralPath $src) {
+                Copy-Item -LiteralPath $src -Destination (Join-Path $InstallDir $extra) -Force
+            }
+        }
+    }
+    $iconCandidates = @()
+    if ($ManifestDir) {
+        $iconCandidates += (Join-Path $ManifestDir "assets\aftertone.ico")
+    }
+    if ($RepoRoot) {
+        $iconCandidates += (Join-Path $RepoRoot "assets\aftertone.ico")
+        $iconCandidates += (Join-Path $RepoRoot "aftertone.ico")
+    }
+    foreach ($iconSrc in $iconCandidates) {
+        if (Test-Path -LiteralPath $iconSrc) {
+            Copy-Item -LiteralPath $iconSrc -Destination $InstalledIcon -Force
+            break
+        }
+    }
+}
+
+function Restore-PreviousCommitFile([string]$BackupCommitPath, [string]$CommitPath) {
+    if ($BackupCommitPath -and (Test-Path -LiteralPath $BackupCommitPath)) {
+        try {
+            Move-Item -LiteralPath $BackupCommitPath -Destination $CommitPath -Force -ErrorAction Stop
+        } catch {
+            Write-Step "Could not roll back $BackupCommitPath -> $CommitPath`: $_" "WARN" "Yellow"
+        }
+    }
+}
+
 function Stop-AfterTonePlugin {
     $procs = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) {
@@ -922,116 +1021,135 @@ function Invoke-AfterToneInstall {
             Stop-Install "Release binary not found at $builtExe"
         }
 
-        # Step 8: Stop running instance, check port conflicts, back up & copy binary
-        Write-Host "`n=== Installing to $InstallDir ===" -ForegroundColor Cyan
-        $WasPreviouslyRunning = (Stop-AfterTonePlugin) -or $WasPreviouslyRunning
+        # Step 8: Detect existing version, update or install cleanly, back up exe + commit.txt
+        $CommitFilePath = Join-Path $InstallDir "commit.txt"
+        $BackupCommitPath = $null
+        $srcHash = (Get-FileHash -LiteralPath $builtExe -Algorithm SHA256).Hash.ToLowerInvariant()
+        $existingInstall = Get-InstalledPluginInfo -ExePath $InstalledExe -InstallRoot $InstallDir -TargetPort $Port
+        $targetVersion = if ($UsedPrebuiltRelease -and $dl -and $dl.Tag) { $dl.Tag } else { "" }
+        $targetLabel = Format-VersionLabel -Version $targetVersion -Commit $CommitSha
+        $isUpgrade = ($null -ne $existingInstall)
+        $alreadyUpToDate = $false
 
-        $portOwner = Get-PortOwner -TargetPort $Port
-        if ($portOwner) {
-            Stop-Install "Port $Port is already in use by '$($portOwner.Name)' (PID $($portOwner.Pid)). Stop that process or pass -Port <other-port>."
-        }
-
-        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-        $BackupExePath = Backup-AndCopyBinary -Source $builtExe -Destination $InstalledExe
-
-        $srcHash = (Get-FileHash -LiteralPath $builtExe -Algorithm SHA256).Hash
-        $dstHash = (Get-FileHash -LiteralPath $InstalledExe -Algorithm SHA256).Hash
-        if ($srcHash -ne $dstHash) {
-            Restore-PreviousBinary -BackupPath $BackupExePath -Destination $InstalledExe -Restart:$WasPreviouslyRunning
-            Stop-Install "Installed binary SHA-256 mismatch (expected $srcHash, got $dstHash)."
-        }
-
-        if (($NeedsBuild -or $UsedPrebuiltRelease) -and $CommitSha -and ($CommitSha -match '^[0-9a-fA-F]{7,40}$')) {
-            Set-Content -LiteralPath (Join-Path $InstallDir "commit.txt") -Value $CommitSha -Encoding Ascii -NoNewline
-        }
-
-        foreach ($extra in @("README.md", "LICENSE")) {
-            $src = Join-Path $RepoRoot $extra
-            if (Test-Path -LiteralPath $src) {
-                Copy-Item -LiteralPath $src -Destination (Join-Path $InstallDir $extra) -Force
+        if ($isUpgrade) {
+            $installedLabel = Format-VersionLabel -Version $existingInstall.RunningVersion -Commit $existingInstall.Commit
+            if ((Test-IsSameInstalledBinary -InstalledInfo $existingInstall -NewExeHash $srcHash) -and $existingInstall.RunningHealthy) {
+                $alreadyUpToDate = $true
+                Write-Host "`n=== Updating Files in $InstallDir ===" -ForegroundColor Cyan
+                Write-Step "Already on latest binary ($installedLabel). Refreshing docs, icon, and shortcut..." "PASS" "Green"
+                Update-InstalledAssets -RepoRoot $RepoRoot -ManifestDir $ManifestDir -InstallDir $InstallDir -InstalledIcon $InstalledIcon
+                $healthInfo = Get-HealthResponse -Urls @("http://127.0.0.1:${Port}/healthz")
+            } else {
+                Write-Host "`n=== Updating AfterTone Plugin in $InstallDir ===" -ForegroundColor Cyan
+                Write-Step "Existing install detected ($installedLabel) -> updating to $targetLabel (user settings preserved)..." "INFO" "Cyan"
             }
+        } else {
+            Write-Host "`n=== Installing to $InstallDir ===" -ForegroundColor Cyan
         }
-        $iconCandidates = @()
-        if ($ManifestDir) {
-            $iconCandidates += (Join-Path $ManifestDir "assets\aftertone.ico")
-        }
-        if ($RepoRoot) {
-            $iconCandidates += (Join-Path $RepoRoot "assets\aftertone.ico")
-            $iconCandidates += (Join-Path $RepoRoot "aftertone.ico")
-        }
-        foreach ($iconSrc in $iconCandidates) {
-            if (Test-Path -LiteralPath $iconSrc) {
-                Copy-Item -LiteralPath $iconSrc -Destination $InstalledIcon -Force
-                break
+
+        if (-not $alreadyUpToDate) {
+            $WasPreviouslyRunning = (Stop-AfterTonePlugin) -or $WasPreviouslyRunning
+
+            $portOwner = Get-PortOwner -TargetPort $Port
+            if ($portOwner) {
+                Stop-Install "Port $Port is already in use by '$($portOwner.Name)' (PID $($portOwner.Pid)). Stop that process or pass -Port <other-port>."
             }
-        }
-        Write-Step "Installed $InstalledExe (SHA-256: $($dstHash.Substring(0, 12))...)" "PASS" "Green"
 
-        # Step 9: Launch & verify health check matches launched instance
-        Write-Host "`n=== Starting Background Tray App ===" -ForegroundColor Cyan
-        $launchArgs = if ($Port -ne 59876) { @("--port", "$Port") } else { @() }
-        $startParams = @{
-            FilePath         = $InstalledExe
-            WorkingDirectory = $InstallDir
-            PassThru         = $true
-        }
-        if ($launchArgs.Count -gt 0) {
-            $startParams.ArgumentList = $launchArgs
-        }
-        $appProc = Start-Process @startParams
-
-        $healthUrls = @("http://127.0.0.1:${Port}/healthz")
-        $healthInfo = $null
-        $ownerMatched = $false
-
-        $expectedHealthCommit = if (($NeedsBuild -or $UsedPrebuiltRelease) -and $CommitSha -and ($CommitSha -match '^[0-9a-fA-F]{7,40}$')) { $CommitSha } else { "" }
-
-        for ($i = 0; $i -lt 25; $i++) {
-            Start-Sleep -Milliseconds 300
-            $candidateHealth = Get-HealthResponse -Urls $healthUrls -ExpectedCommit $expectedHealthCommit
-            if ($candidateHealth) {
-                $owner = Get-PortOwner -TargetPort $Port
-                $liveSameName = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
-                if (($owner -and $owner.Pid -eq $appProc.Id) -or ($expectedHealthCommit -and $candidateHealth.commit) -or ($owner -and ($liveSameName.Id -contains $owner.Pid))) {
-                    $healthInfo = $candidateHealth
-                    $ownerMatched = $true
-                    break
-                }
+            New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+            if (Test-Path -LiteralPath $CommitFilePath) {
+                $BackupCommitPath = "$CommitFilePath.install.old"
+                Copy-Item -LiteralPath $CommitFilePath -Destination $BackupCommitPath -Force -ErrorAction SilentlyContinue
             }
-            if ($appProc.HasExited) {
-                # Give a brief grace window in case the app detached/relaunched itself.
-                Start-Sleep -Milliseconds 700
-                $relaunchHealth = Get-HealthResponse -Urls $healthUrls -ExpectedCommit $expectedHealthCommit
-                $owner = Get-PortOwner -TargetPort $Port
-                $liveSameName = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
-                if ($relaunchHealth -and $owner -and ($liveSameName.Id -contains $owner.Pid)) {
-                    $healthInfo = $relaunchHealth
-                    $ownerMatched = $true
-                    break
-                }
-                Show-LogTail -Path $LogFilePath -Lines 20
+            $BackupExePath = Backup-AndCopyBinary -Source $builtExe -Destination $InstalledExe
+
+            $dstHash = (Get-FileHash -LiteralPath $InstalledExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($srcHash -ne $dstHash) {
+                Restore-PreviousCommitFile -BackupCommitPath $BackupCommitPath -CommitPath $CommitFilePath
                 Restore-PreviousBinary -BackupPath $BackupExePath -Destination $InstalledExe -Restart:$WasPreviouslyRunning
-                Stop-Install "AfterTone Plugin exited immediately (exit code $($appProc.ExitCode))."
+                Stop-Install "Installed binary SHA-256 mismatch (expected $srcHash, got $dstHash)."
             }
+
+            if (($NeedsBuild -or $UsedPrebuiltRelease) -and $CommitSha -and ($CommitSha -match '^[0-9a-fA-F]{7,40}$')) {
+                Set-Content -LiteralPath $CommitFilePath -Value $CommitSha -Encoding Ascii -NoNewline
+            }
+
+            Update-InstalledAssets -RepoRoot $RepoRoot -ManifestDir $ManifestDir -InstallDir $InstallDir -InstalledIcon $InstalledIcon
+            $verb = if ($isUpgrade) { "Updated" } else { "Installed" }
+            Write-Step "$verb $InstalledExe (SHA-256: $($dstHash.Substring(0, 12).ToUpperInvariant())...)" "PASS" "Green"
+
+            # Step 9: Launch & verify health check matches launched instance
+            Write-Host "`n=== Starting Background Tray App ===" -ForegroundColor Cyan
+            $launchArgs = if ($Port -ne 59876) { @("--port", "$Port") } else { @() }
+            $startParams = @{
+                FilePath         = $InstalledExe
+                WorkingDirectory = $InstallDir
+                PassThru         = $true
+            }
+            if ($launchArgs.Count -gt 0) {
+                $startParams.ArgumentList = $launchArgs
+            }
+            $appProc = Start-Process @startParams
+
+            $healthUrls = @("http://127.0.0.1:${Port}/healthz")
+            $healthInfo = $null
+            $ownerMatched = $false
+
+            $expectedHealthCommit = if (($NeedsBuild -or $UsedPrebuiltRelease) -and $CommitSha -and ($CommitSha -match '^[0-9a-fA-F]{7,40}$')) { $CommitSha } else { "" }
+
+            for ($i = 0; $i -lt 25; $i++) {
+                Start-Sleep -Milliseconds 300
+                $candidateHealth = Get-HealthResponse -Urls $healthUrls -ExpectedCommit $expectedHealthCommit
+                if ($candidateHealth) {
+                    $owner = Get-PortOwner -TargetPort $Port
+                    $liveSameName = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
+                    if (($owner -and $owner.Pid -eq $appProc.Id) -or ($expectedHealthCommit -and $candidateHealth.commit) -or ($owner -and ($liveSameName.Id -contains $owner.Pid))) {
+                        $healthInfo = $candidateHealth
+                        $ownerMatched = $true
+                        break
+                    }
+                }
+                if ($appProc.HasExited) {
+                    # Give a brief grace window in case the app detached/relaunched itself.
+                    Start-Sleep -Milliseconds 700
+                    $relaunchHealth = Get-HealthResponse -Urls $healthUrls -ExpectedCommit $expectedHealthCommit
+                    $owner = Get-PortOwner -TargetPort $Port
+                    $liveSameName = @(Get-Process -Name "aftertone-plugin" -ErrorAction SilentlyContinue)
+                    if ($relaunchHealth -and $owner -and ($liveSameName.Id -contains $owner.Pid)) {
+                        $healthInfo = $relaunchHealth
+                        $ownerMatched = $true
+                        break
+                    }
+                    Show-LogTail -Path $LogFilePath -Lines 20
+                    Restore-PreviousCommitFile -BackupCommitPath $BackupCommitPath -CommitPath $CommitFilePath
+                    Restore-PreviousBinary -BackupPath $BackupExePath -Destination $InstalledExe -Restart:$WasPreviouslyRunning
+                    Stop-Install "AfterTone Plugin exited immediately (exit code $($appProc.ExitCode))."
+                }
+            }
+
+            if (-not $healthInfo -or -not $ownerMatched) {
+                try {
+                    if (-not $appProc.HasExited) { Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue }
+                } catch { }
+                Show-LogTail -Path $LogFilePath -Lines 20
+                Restore-PreviousCommitFile -BackupCommitPath $BackupCommitPath -CommitPath $CommitFilePath
+                Restore-PreviousBinary -BackupPath $BackupExePath -Destination $InstalledExe -Restart:$WasPreviouslyRunning
+                Stop-Install "Health check failed on port $Port. Installation aborted and rolled back."
+            }
+
+            # Remove backups only after the new binary is verified healthy.
+            if ($BackupExePath -and (Test-Path -LiteralPath $BackupExePath)) {
+                Remove-Item -LiteralPath $BackupExePath -Force -ErrorAction SilentlyContinue
+            }
+            if ($BackupCommitPath -and (Test-Path -LiteralPath $BackupCommitPath)) {
+                Remove-Item -LiteralPath $BackupCommitPath -Force -ErrorAction SilentlyContinue
+            }
+
+            $shortCommit = if ($healthInfo.commit -and $healthInfo.commit.Length -ge 7) { $healthInfo.commit.Substring(0, 7) } else { "unknown" }
+            $doneMsg = if ($isUpgrade) { "Updated and verified healthy (commit $shortCommit)!" } else { "Background tray server is running and healthy (commit $shortCommit)!" }
+            Write-Step $doneMsg "PASS" "Green"
         }
 
-        if (-not $healthInfo -or -not $ownerMatched) {
-            try {
-                if (-not $appProc.HasExited) { Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue }
-            } catch { }
-            Show-LogTail -Path $LogFilePath -Lines 20
-            Restore-PreviousBinary -BackupPath $BackupExePath -Destination $InstalledExe -Restart:$WasPreviouslyRunning
-            Stop-Install "Health check failed on port $Port. Installation aborted and rolled back."
-        }
-
-        # Remove backup only after the new binary is verified healthy.
-        if ($BackupExePath -and (Test-Path -LiteralPath $BackupExePath)) {
-            Remove-Item -LiteralPath $BackupExePath -Force -ErrorAction SilentlyContinue
-        }
-
-        $shownHost = if ($healthInfo.host) { $healthInfo.host } else { "127.0.0.1:${Port}" }
-        $shortCommit = if ($healthInfo.commit -and $healthInfo.commit.Length -ge 7) { $healthInfo.commit.Substring(0, 7) } else { "unknown" }
-        Write-Step "Background tray server is running and healthy (commit $shortCommit)!" "PASS" "Green"
+        $shownHost = if ($healthInfo -and $healthInfo.host) { $healthInfo.host } else { "127.0.0.1:${Port}" }
 
         # Step 10: Create Start Menu shortcut (only after health check passes)
         try {
@@ -1062,7 +1180,10 @@ function Invoke-AfterToneInstall {
 
         Write-Host "`nBitChord Addon Manifest URL:" -ForegroundColor Cyan
         Write-Host "  http://${shownHost}/manifest.json" -ForegroundColor White
-        Write-Host "`nTip: Right-click or left-click the AfterTone icon in Windows hidden app icons to Copy URL, Check for Updates, or toggle 'Run on Startup'." -ForegroundColor Gray
+        if ($healthInfo -and $healthInfo.tailscale_host) {
+            Write-Host "  http://$($healthInfo.tailscale_host)/manifest.json  (Tailscale)" -ForegroundColor White
+        }
+        Write-Host "`nTip: Right-click or left-click the AfterTone icon in Windows hidden app icons to Copy URLs, toggle 'Enable Tailscale Access', 'Run on Startup', or open 'Updates'." -ForegroundColor Gray
     } finally {
         if ($null -eq $PrevBuildCommit) {
             Remove-Item Env:AFTERTONE_BUILD_COMMIT -ErrorAction SilentlyContinue
